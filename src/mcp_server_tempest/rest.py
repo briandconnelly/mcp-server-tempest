@@ -1,14 +1,21 @@
 import json
 import math
-from collections.abc import AsyncGenerator, Mapping
-from contextlib import asynccontextmanager
-from typing import Any, Literal
+from collections.abc import Callable, Mapping
+from typing import Any, Literal, TypeVar
 
 import aiohttp
 from marshmallow.exceptions import MarshmallowError
-from weatherflow4py.api import WeatherFlowRestAPI
+from weatherflow4py.models.rest.forecast import WeatherDataForecastREST as _ForecastREST
+from weatherflow4py.models.rest.stations import StationsResponseREST as _StationsREST
 
 from .errors import ErrorCode, WeatherFlowError, list_stations_repair
+
+T = TypeVar("T")
+
+# weatherflow4py's dataclass_json models add `from_json`/`to_dict` at runtime
+# but don't declare them, so bind them as Any for the type checker.
+StationsResponseREST: Any = _StationsREST
+WeatherDataForecastREST: Any = _ForecastREST
 
 # Total per-request budget for an upstream WeatherFlow call. weatherflow4py
 # creates its own aiohttp session with NO timeout (aiohttp would otherwise
@@ -22,21 +29,28 @@ _REQUEST_TIMEOUT_SECONDS = 15
 _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=_REQUEST_TIMEOUT_SECONDS)
 
 
-@asynccontextmanager
-async def _api_session(token: str) -> AsyncGenerator[Any]:
-    """Yield a WeatherFlowRestAPI bound to a timeout-scoped session we own.
+# WeatherFlow REST base URL. Module-level (not configurable from the
+# environment) so a configured token can never be redirected to another host;
+# tests patch it in-process to point at a loopback fixture server.
+_BASE_URL = "https://swd.weatherflow.com/swd/rest"
 
-    The session is created and closed here (weatherflow4py won't close a
-    caller-provided session), so no aiohttp session leaks across calls.
 
-    Yields `Any` rather than `WeatherFlowRestAPI`: weatherflow4py's response
-    models are not fully typed (their runtime `.to_dict()` / indexing is absent
-    from the declared types), so a precise handle type makes `ty` reject the
-    `.to_dict()` calls below for methods that genuinely exist at runtime.
+async def _get_text(token: str, endpoint: str, params: Mapping[str, Any] | None = None) -> str:
+    """GET a WeatherFlow REST endpoint and return the response body.
+
+    We issue the request ourselves instead of calling weatherflow4py's
+    `WeatherFlowRestAPI`, because its `_make_request` `print()`s the whole
+    response body to stdout when decoding fails — which corrupts the MCP stdio
+    transport (#149) — and its session is never closed. The session is created
+    and closed here with an explicit timeout. Decoding happens in the callers.
     """
+    query = {"token": token, **(params or {})}
     async with aiohttp.ClientSession(timeout=_REQUEST_TIMEOUT) as session:
-        async with WeatherFlowRestAPI(token, session=session) as api:
-            yield api
+        async with session.get(
+            f"{_BASE_URL}/{endpoint}", params=query, headers={"Accept": "application/json"}
+        ) as response:
+            response.raise_for_status()
+            return await response.text()
 
 
 # Parse-failure exception types from `weatherflow4py.api._make_request()`'s
@@ -47,6 +61,13 @@ async def _api_session(token: str) -> AsyncGenerator[Any]:
 _PARSE_FAILURE_EXCEPTIONS: tuple[type[Exception], ...] = (
     MarshmallowError,
     json.JSONDecodeError,
+    # dataclasses_json's decode path does a bare `kvs[field.name]` lookup, so a
+    # syntactically valid body missing a required key raises KeyError; a
+    # non-object body raises TypeError/AttributeError. These are caught only
+    # around the decode call itself (see _decode), never around our own code.
+    KeyError,
+    TypeError,
+    AttributeError,
 )
 
 
@@ -80,7 +101,8 @@ Operation = Literal["stations", "station", "forecast", "observation"]
 
 # URL repeated in every wrapper's parse-failure hint; lift to a constant so
 # the repo move doesn't require touching four call sites.
-_ISSUES_URL = "https://github.com/briandconnelly/mcp-server-tempest/issues"
+ISSUES_URL = "https://github.com/briandconnelly/mcp-server-tempest/issues"
+_ISSUES_URL = ISSUES_URL
 
 
 def _translate_response_error(
@@ -157,13 +179,34 @@ def _translate_response_error(
     )
 
 
-async def api_get_stations(token: str) -> dict:
+def _decode(operation: Operation, decode: Callable[[], T]) -> T:
+    """Run an upstream-body decode step, mapping parse failures to
+    upstream_invalid_response. Scoped to the decode call only, so genuine
+    server-side defects elsewhere still surface as internal_error."""
     try:
-        async with _api_session(token) as api:
-            stations = await api.async_get_stations()
-            return stations.to_dict()
+        return decode()
+    except _PARSE_FAILURE_EXCEPTIONS as exc:
+        raise WeatherFlowError(
+            code=ErrorCode.UPSTREAM_INVALID_RESPONSE,
+            message="Failed to parse WeatherFlow API response.",
+            hint=f"Report at {ISSUES_URL} if persistent.",
+            details={"operation": operation, "exception_type": type(exc).__name__},
+        ) from exc
+
+
+async def _fetch(
+    token: str,
+    endpoint: str,
+    *,
+    operation: Operation,
+    station_id: int | None = None,
+    params: Mapping[str, Any] | None = None,
+) -> str:
+    """Fetch an endpoint body, translating transport and HTTP errors."""
+    try:
+        return await _get_text(token, endpoint, params)
     except aiohttp.ClientResponseError as e:
-        raise _translate_response_error(e, operation="stations") from e
+        raise _translate_response_error(e, operation=operation, station_id=station_id) from e
     except (TimeoutError, aiohttp.ClientError) as e:
         # transport / DNS / connection error, or our _REQUEST_TIMEOUT firing
         # (the total-timeout path raises asyncio.TimeoutError, which is
@@ -172,103 +215,61 @@ async def api_get_stations(token: str) -> dict:
             code=ErrorCode.UPSTREAM_UNAVAILABLE,
             message="Could not reach WeatherFlow API in time.",
             hint="Check network connectivity; retry.",
-            details={"operation": "stations"},
+            details={"operation": operation},
         ) from e
-    except WeatherFlowError:
-        # Don't wrap our own typed errors — they already carry codes.
-        raise
-    except _PARSE_FAILURE_EXCEPTIONS as exc:
-        # See _PARSE_FAILURE_EXCEPTIONS at top of module. Genuine server-side
-        # defects propagate to _dispatch's internal_error boundary instead.
-        raise WeatherFlowError(
-            code=ErrorCode.UPSTREAM_INVALID_RESPONSE,
-            message="Failed to parse WeatherFlow API response.",
-            hint=f"Report at {_ISSUES_URL} if persistent.",
-            details={"operation": "stations", "exception_type": type(exc).__name__},
-        ) from exc
+
+
+async def api_get_stations(token: str) -> dict:
+    text = await _fetch(token, "stations", operation="stations")
+    return _decode("stations", lambda: StationsResponseREST.from_json(text).to_dict())
 
 
 async def api_get_station_id(station_id: int, token: str) -> dict:
-    try:
-        async with _api_session(token) as api:
-            station = await api.async_get_station(station_id=station_id)
-            if not station:
-                raise WeatherFlowError(
-                    code=ErrorCode.STATION_NOT_FOUND,
-                    message="Station not found.",
-                    hint="Call tempest_get_stations to list valid station_ids.",
-                    field_name="station_id",
-                    value=station_id,
-                    repair=list_stations_repair(),
-                    # No upstream_status — the API returned 200 with an empty list.
-                    details={"operation": "station"},
-                )
-            return station[0].to_dict()
-    except aiohttp.ClientResponseError as e:
-        raise _translate_response_error(e, operation="station", station_id=station_id) from e
-    except (TimeoutError, aiohttp.ClientError) as e:
+    text = await _fetch(token, f"stations/{station_id}", operation="station", station_id=station_id)
+    stations = _decode("station", lambda: StationsResponseREST.from_json(text).stations)
+    if not stations:
         raise WeatherFlowError(
-            code=ErrorCode.UPSTREAM_UNAVAILABLE,
-            message="Could not reach WeatherFlow API in time.",
-            hint="Check network connectivity; retry.",
+            code=ErrorCode.STATION_NOT_FOUND,
+            message="Station not found.",
+            hint="Call tempest_get_stations to list valid station_ids.",
+            field_name="station_id",
+            value=station_id,
+            repair=list_stations_repair(),
+            # No upstream_status — the API returned 200 with an empty list.
             details={"operation": "station"},
-        ) from e
-    except WeatherFlowError:
-        raise
-    except _PARSE_FAILURE_EXCEPTIONS as exc:
-        raise WeatherFlowError(
-            code=ErrorCode.UPSTREAM_INVALID_RESPONSE,
-            message="Failed to parse WeatherFlow API response.",
-            hint=f"Report at {_ISSUES_URL} if persistent.",
-            details={"operation": "station", "exception_type": type(exc).__name__},
-        ) from exc
+        )
+    return _decode("station", lambda: stations[0].to_dict())
 
 
 async def api_get_forecast(station_id: int, token: str) -> dict:
-    try:
-        async with _api_session(token) as api:
-            forecast = await api.async_get_forecast(station_id=station_id)
-            return forecast.to_dict()
-    except aiohttp.ClientResponseError as e:
-        raise _translate_response_error(e, operation="forecast", station_id=station_id) from e
-    except (TimeoutError, aiohttp.ClientError) as e:
-        raise WeatherFlowError(
-            code=ErrorCode.UPSTREAM_UNAVAILABLE,
-            message="Could not reach WeatherFlow API in time.",
-            hint="Check network connectivity; retry.",
-            details={"operation": "forecast"},
-        ) from e
-    except WeatherFlowError:
-        raise
-    except _PARSE_FAILURE_EXCEPTIONS as exc:
-        raise WeatherFlowError(
-            code=ErrorCode.UPSTREAM_INVALID_RESPONSE,
-            message="Failed to parse WeatherFlow API response.",
-            hint=f"Report at {_ISSUES_URL} if persistent.",
-            details={"operation": "forecast", "exception_type": type(exc).__name__},
-        ) from exc
+    text = await _fetch(
+        token,
+        "better_forecast",
+        operation="forecast",
+        station_id=station_id,
+        params={"station_id": station_id},
+    )
+    return _decode("forecast", lambda: WeatherDataForecastREST.from_json(text).to_dict())
 
 
 async def api_get_observation(station_id: int, token: str) -> dict:
-    try:
-        async with _api_session(token) as api:
-            observation = await api.async_get_observation(station_id=station_id)
-            return observation.to_dict()
-    except aiohttp.ClientResponseError as e:
-        raise _translate_response_error(e, operation="observation", station_id=station_id) from e
-    except (TimeoutError, aiohttp.ClientError) as e:
-        raise WeatherFlowError(
-            code=ErrorCode.UPSTREAM_UNAVAILABLE,
-            message="Could not reach WeatherFlow API in time.",
-            hint="Check network connectivity; retry.",
-            details={"operation": "observation"},
-        ) from e
-    except WeatherFlowError:
-        raise
-    except _PARSE_FAILURE_EXCEPTIONS as exc:
+    """Return the raw observation payload.
+
+    Deliberately NOT decoded through weatherflow4py's `ObservationStationREST`:
+    that decoder fills missing counters (precip accumulations, lightning counts
+    and distance) with 0, erasing the difference between "station reported
+    zero" and "station reported nothing" (#147). Our Pydantic model validates
+    the raw payload instead and keeps absent readings as None.
+    """
+    text = await _fetch(
+        token, f"observations/station/{station_id}", operation="observation", station_id=station_id
+    )
+    data = _decode("observation", lambda: json.loads(text))
+    if not isinstance(data, dict):
         raise WeatherFlowError(
             code=ErrorCode.UPSTREAM_INVALID_RESPONSE,
             message="Failed to parse WeatherFlow API response.",
-            hint=f"Report at {_ISSUES_URL} if persistent.",
-            details={"operation": "observation", "exception_type": type(exc).__name__},
-        ) from exc
+            hint=f"Report at {ISSUES_URL} if persistent.",
+            details={"operation": "observation", "exception_type": type(data).__name__},
+        )
+    return data

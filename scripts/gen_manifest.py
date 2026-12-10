@@ -96,7 +96,9 @@ def build_manifest() -> dict:
             "cache_ttl": {
                 "type": "number",
                 "title": "In-memory cache TTL (seconds)",
-                "description": "How long tool responses are cached in memory.",
+                "description": (
+                    "How long tool responses are cached in memory. 0 disables the in-memory cache."
+                ),
                 "default": 300,
                 "required": False,
             },

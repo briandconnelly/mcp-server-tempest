@@ -1111,11 +1111,13 @@ class TestRelaxedSchema:
         assert "air_temperature" in fc["required"]
         assert "conditions" in fc["required"]
 
-        # Observation: derived fields optional, core fields required
+        # Observation: every measurement optional (stations omit readings
+        # they don't report, #148), and non-nullable because absent readings
+        # are omitted rather than emitted as null (#147).
         obs = _OBSERVATION_SCHEMA["$defs"]["WeatherObservation"]
-        assert "heat_index" not in obs.get("required", [])
-        assert "air_temperature" in obs["required"]
-        assert "feels_like" in obs["required"]
+        assert obs["required"] == ["timestamp", "observed_at"]
+        assert obs["properties"]["air_temperature"] == {"type": "number"}
+        assert "anyOf" in obs["properties"]["lightning_strike_last_at"]
 
         # Stations: internal IDs optional, core fields required
         st = _STATIONS_SCHEMA["$defs"]["WeatherStation"]

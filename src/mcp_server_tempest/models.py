@@ -339,53 +339,65 @@ class Forecast(BaseModel):
 
 # Observation Models
 class WeatherObservation(BaseModel):
-    """Detailed weather observation"""
+    """Detailed weather observation.
+
+    Every measurement is optional: stations omit readings they do not report
+    (missing sensor, low-battery wind shutdown, firmware differences). An
+    absent reading stays None and is omitted from tool output, so it is never
+    confused with a measured zero.
+    """
 
     timestamp: int = Field(description="Unix timestamp of the observation")
-    air_temperature: float
-    barometric_pressure: float
-    station_pressure: float = Field(description="Station-level atmospheric pressure")
-    pressure_trend: PressureTrend
-    sea_level_pressure: float = Field(description="Sea level adjusted atmospheric pressure")
-    relative_humidity: int = Field(ge=0, le=100)
-    precip: float = Field(ge=0, description="Current precipitation rate")
-    precip_accum_last_1hr: float = Field(ge=0)
-    precip_accum_local_day: float = Field(ge=0)
-    precip_accum_local_day_final: float = Field(
-        ge=0, description="Final precipitation total for current day"
+    air_temperature: float | None = None
+    barometric_pressure: float | None = None
+    station_pressure: float | None = Field(None, description="Station-level atmospheric pressure")
+    pressure_trend: PressureTrend | None = None
+    sea_level_pressure: float | None = Field(
+        None, description="Sea level adjusted atmospheric pressure"
     )
-    precip_accum_local_yesterday: float = Field(ge=0)
-    precip_accum_local_yesterday_final: float = Field(
-        ge=0, description="Final precipitation total for yesterday"
+    relative_humidity: int | None = Field(None, ge=0, le=100)
+    precip: float | None = Field(None, ge=0, description="Current precipitation rate")
+    precip_accum_last_1hr: float | None = Field(None, ge=0)
+    precip_accum_local_day: float | None = Field(None, ge=0)
+    precip_accum_local_day_final: float | None = Field(
+        None, ge=0, description="Final precipitation total for current day"
     )
-    precip_analysis_type_yesterday: int
-    precip_minutes_local_day: int = Field(ge=0)
-    precip_minutes_local_yesterday: int = Field(ge=0)
-    precip_minutes_local_yesterday_final: int = Field(
-        ge=0, description="Final minutes of precipitation yesterday"
+    precip_accum_local_yesterday: float | None = Field(None, ge=0)
+    precip_accum_local_yesterday_final: float | None = Field(
+        None, ge=0, description="Final precipitation total for yesterday"
     )
-    wind_avg: float = Field(ge=0)
-    wind_direction: int = Field(ge=0, le=360, description="Wind direction in degrees")
-    wind_gust: float = Field(ge=0)
-    wind_lull: float = Field(ge=0, description="Wind lull (minimum wind speed)")
-    solar_radiation: float = Field(ge=0)
-    uv: float = Field(ge=0)
-    brightness: float = Field(ge=0, description="Light intensity in lux")
+    precip_analysis_type_yesterday: int | None = None
+    precip_minutes_local_day: int | None = Field(None, ge=0)
+    precip_minutes_local_yesterday: int | None = Field(None, ge=0)
+    precip_minutes_local_yesterday_final: int | None = Field(
+        None, ge=0, description="Final minutes of precipitation yesterday"
+    )
+    wind_avg: float | None = Field(None, ge=0)
+    wind_direction: int | None = Field(None, ge=0, le=360, description="Wind direction in degrees")
+    wind_gust: float | None = Field(None, ge=0)
+    wind_lull: float | None = Field(None, ge=0, description="Wind lull (minimum wind speed)")
+    solar_radiation: float | None = Field(None, ge=0)
+    uv: float | None = Field(None, ge=0)
+    brightness: float | None = Field(None, ge=0, description="Light intensity in lux")
     lightning_strike_last_epoch: int | None = Field(
         None, description="Unix timestamp of last lightning strike"
     )
     lightning_strike_last_distance: int | None = None
-    lightning_strike_count: int = Field(ge=0)
-    lightning_strike_count_last_1hr: int = Field(ge=0)
-    lightning_strike_count_last_3hr: int = Field(ge=0)
-    feels_like: float = Field(description="Apparent temperature (heat index or wind chill)")
-    heat_index: float
-    wind_chill: float
-    dew_point: float
-    wet_bulb_temperature: float
-    wet_bulb_globe_temperature: float
-    delta_t: float = Field(description="Delta T (difference between air temp and wet bulb temp)")
-    air_density: float
+    lightning_strike_count: int | None = Field(None, ge=0)
+    lightning_strike_count_last_1hr: int | None = Field(None, ge=0)
+    lightning_strike_count_last_3hr: int | None = Field(None, ge=0)
+    feels_like: float | None = Field(
+        None, description="Apparent temperature (heat index or wind chill)"
+    )
+    heat_index: float | None = None
+    wind_chill: float | None = None
+    dew_point: float | None = None
+    wet_bulb_temperature: float | None = None
+    wet_bulb_globe_temperature: float | None = None
+    delta_t: float | None = Field(
+        None, description="Delta T (difference between air temp and wet bulb temp)"
+    )
+    air_density: float | None = None
 
     @computed_field(description="RFC3339 UTC form of `timestamp`.")
     @property
@@ -405,12 +417,12 @@ class WeatherObservation(BaseModel):
     @computed_field(
         description=(
             "16-point compass form of `wind_direction` (e.g. NNE); the direction "
-            "the wind blows from."
+            "the wind blows from. Omitted when `wind_direction` is unavailable."
         )
     )
     @property
-    def wind_direction_cardinal(self) -> str:
-        return _cardinal(self.wind_direction)
+    def wind_direction_cardinal(self) -> str | None:
+        return None if self.wind_direction is None else _cardinal(self.wind_direction)
 
 
 # Main Response Models

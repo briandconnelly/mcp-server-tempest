@@ -17,6 +17,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instructions and in the capability contract's `caching` section, so the
   capability fingerprint changes.
 
+### Fixed
+
+- Observations no longer report `0` for a reading the station did not send.
+  The upstream decoder filled missing precipitation and lightning counters
+  with zero; observations are now validated from the raw payload, and an
+  unreported reading is omitted from its entry in both summary and detailed
+  modes, while a measured `0` is kept (#147). The observation output schema
+  marks every measurement except `timestamp` optional and non-nullable.
+- A missing sensor reading (e.g. `brightness`, or wind during a low-battery
+  shutdown) no longer fails `tempest_get_observation` with `internal_error`;
+  the remaining measurements are returned, and `wind_direction_cardinal` is
+  omitted when `wind_direction` is (#148).
+- Malformed upstream responses no longer write decoder diagnostics to stdout,
+  which corrupted the MCP stdio stream. The server now performs the HTTP
+  request itself instead of using weatherflow4py's client, which printed them.
+  Upstream payloads that fail model validation report
+  `upstream_invalid_response` instead of `internal_error` (#149).
+- A successful fetch is returned even if its cache entry is evicted or expires
+  before the response is built. Previously a concurrent request or a zero
+  `WEATHERFLOW_CACHE_TTL` turned it into `KeyError`/`internal_error`.
+  `WEATHERFLOW_CACHE_TTL=0` now disables the in-memory cache; a negative value
+  logs a warning and uses the default (#150).
+- The server starts when the station disk cache directory cannot be created
+  (or `WEATHERFLOW_DISK_CACHE_TTL` is invalid), logging one warning and running
+  with the in-memory cache only (#151).
+
 ### Removed
 
 - Advisory client log notifications (`ctx.info`: fetch started, cache hits)
