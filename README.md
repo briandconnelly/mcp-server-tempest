@@ -135,10 +135,10 @@ stdio (the default for `uvx mcp-server-tempest` and the configuration above).
 
 | Tool | Use it for | Arguments |
 |------|-----------|-----------|
-| `tempest_get_stations` | Listing your stations, their locations, and devices. Start here: station IDs can't be guessed. | none |
-| `tempest_get_station_details` | One station's configuration and hardware, plus the sensor `capabilities` the station list omits | `station_id` |
+| `tempest_get_stations` | Listing your stations, their locations, and devices. Start here: station IDs can't be guessed. | `refresh` (default `false`) |
+| `tempest_get_station_details` | One station's configuration and hardware, plus the sensor `capabilities` the station list omits | `station_id`; `refresh` |
 | `tempest_get_observation` | Current conditions | `station_id`; `detailed` (default `false`: condensed); `refresh` (default `false`) |
-| `tempest_get_forecast` | Hourly and daily forecast, plus a current snapshot | `station_id`; `hours` 1–48 (default 6); `days` 1–10 (default 2); `detailed`; `refresh` |
+| `tempest_get_forecast` | Hourly and daily forecast, plus a current snapshot | `station_id`; `hours` 0–48 (default 6; 0 skips hourly); `days` 0–10 (default 2; 0 skips daily); `detailed`; `refresh` |
 | `tempest_get_capabilities` | What the server does and doesn't do, its tools, error codes, and a fingerprint of its interface. Needs no API token. | none |
 
 The same capability summary is available as the MCP resource `tempest://capabilities`.

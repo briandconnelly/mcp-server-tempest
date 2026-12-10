@@ -12,6 +12,7 @@ import logging
 import re
 from collections.abc import Mapping, Sequence
 
+from fastmcp.exceptions import NotFoundError
 from fastmcp.exceptions import ValidationError as FastMCPValidationError
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from pydantic import TypeAdapter, ValidationError
@@ -88,14 +89,41 @@ def _typed_value(prop: object, value: object) -> int | float | bool | None:
     return typed if isinstance(typed, (int, float)) else None
 
 
+def _allowed_for(prop: object) -> dict | None:
+    """The published type and bounds of one input property, for an agent that
+    must choose a valid value itself."""
+    if not isinstance(prop, Mapping):
+        return None
+    members = prop.get("anyOf")
+    if not isinstance(members, list):
+        members = [prop]
+    out: dict = {}
+    for m in members:
+        if not isinstance(m, Mapping) or m.get("type") == "null":
+            continue
+        for key in ("type", "minimum", "maximum"):
+            if key in m:
+                out[key] = m[key]
+    return out or None
+
+
 def _repair_for(
     errors: Sequence[Mapping],
     tool_name: str,
     arguments: Mapping,
     schema: Mapping | None,
+    details: dict | None = None,
 ) -> dict | None:
     """One callable corrective call that fixes every reported error at once
-    and preserves the caller's intent.
+    without silently changing what the caller asked for.
+
+    An out-of-range number is clamped to the nearest bound, and each clamp is
+    disclosed in ``details["repair_changes"]`` so the agent can check it
+    against the user's request. An unusable value that cannot be clamped
+    (e.g. refresh="latest") gets NO repair: dropping it would silently apply
+    the default (refresh=false serves cached data), which may be the opposite
+    of the caller's intent. ``details["allowed"]`` then gives the published
+    type and bounds so the agent can choose a valid value itself.
 
     Pydantic reports all argument errors together (verified: hours=100 with
     days=0 yields both), so the retry corrects or drops *each* offending
@@ -119,8 +147,8 @@ def _repair_for(
             typed = _typed_value(properties[k], v)
             if typed is not None:
                 args[k] = typed
-    corrected = False
-    dropped_invalid = False
+    changes: list[dict] = []
+    allowed: dict = {}
     for err, name, is_unknown in zip(errors, names, unknown):
         if is_unknown or name is None or name not in properties:
             continue  # unknown arguments are dropped
@@ -128,16 +156,26 @@ def _repair_for(
         bound = next((ctx[k] for k in _BOUND_KEYS if isinstance(ctx.get(k), int)), None)
         if bound is not None:
             args[name] = bound  # clamp to the nearest valid value
-            corrected = True
-        else:
-            # an optional argument with an unusable value is omitted, so the
-            # server applies its default
-            dropped_invalid = True
+            change: dict = {"argument": name, "repair_value": bound}
+            requested = _safe_reflected_value(err.get("type"), err.get("input"))
+            if requested is not None:
+                change["requested"] = requested
+            changes.append(change)
+        elif (spec := _allowed_for(properties[name])) is not None:
+            allowed[name] = spec
+    if details is not None:
+        if changes:
+            details["repair_changes"] = changes
+        if allowed:
+            details["allowed"] = allowed
+    if allowed:
+        # No faithful corrective call exists; the agent picks the value.
+        return None
     if any(r not in args for r in schema.get("required") or ()):
         return None
-    if corrected:
+    if changes:
         next_step = "retry_with_corrected_arguments"
-    elif dropped_invalid or not any(unknown):
+    elif not any(unknown):
         next_step = "retry_without_invalid_arguments"
     else:
         next_step = "retry_without_unknown_arguments"
@@ -188,11 +226,15 @@ def _validation_error_to_weatherflow(
         details["error_count"] = len(errors)
     repair = None
     if tool_name is not None:
-        repair = _repair_for(errors, tool_name, arguments or {}, schema)
+        repair = _repair_for(errors, tool_name, arguments or {}, schema, details)
     return WeatherFlowError(
         code=ErrorCode.INVALID_ARGUMENT,
         message=first.get("msg", "Invalid argument."),
-        hint="Follow `repair` when present; see the tool's inputSchema for the allowed shape.",
+        hint=(
+            "Follow `repair` when present, after checking details.repair_changes "
+            "(clamped values) against the user's request. Without a repair, pick a "
+            "valid value from details.allowed or the tool's inputSchema."
+        ),
         field_name=None if unknown else name,
         value=_safe_reflected_value(error_type, first.get("input")),
         repair=repair,
@@ -225,6 +267,23 @@ class TempestContractMiddleware(Middleware):
             return await self._invalid_argument(exc.__cause__, context)
         except ValidationError as exc:
             return await self._invalid_argument(exc, context)
+        except NotFoundError:
+            # Without this, FastMCP answers a stale or mistyped tool name with
+            # plain text and no `code`, breaking the documented error contract
+            # on exactly the path an agent holding an old surface hits. The
+            # name is caller-controlled, so it is not reflected.
+            rid = _new_request_id()
+            wfe = WeatherFlowError(
+                code=ErrorCode.UNKNOWN_TOOL,
+                message="No tool with that name exists on this server.",
+                hint=(
+                    "Re-read tools/list (or follow `repair`) and choose a listed "
+                    "tool; names may have changed since your client cached them."
+                ),
+                repair=repair_call("list_tools", "tempest_get_capabilities"),
+            )
+            logger.warning("rid=%s code=%s", rid, wfe.code.value)
+            return wfe.to_tool_result(rid)
 
     @staticmethod
     async def _invalid_argument(exc: ValidationError, context: MiddlewareContext):

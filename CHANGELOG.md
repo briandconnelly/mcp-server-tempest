@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `tempest_get_stations` and `tempest_get_station_details` accept `refresh`,
+  bypassing the memory and disk caches. `station_not_found` and station-scoped
+  `auth_forbidden` repairs now call `tempest_get_stations` with
+  `refresh: true`, so a cached list cannot hand back the rejected station.
+- Observation results carry `observation_available` (false when `obs` is
+  empty).
+- `tempest_get_forecast` accepts `hours=0` / `days=0` to skip a series.
+- New error code `unknown_tool`: a call to an unregistered tool name now
+  returns the structured error envelope with a repair to
+  `tempest_get_capabilities` instead of FastMCP's plain text.
+
 - `tools/list`, `resources/list`, `resources/templates/list` and
   `resources/read` results carry a SEP-2549 cache freshness hint on
   2026-07-28 and later (`ttlMs=3600000`, `cacheScope="public"`), replacing the
@@ -16,6 +27,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tool-call results stay uncacheable. The hint is described in the
   instructions and in the capability contract's `caching` section, so the
   capability fingerprint changes.
+
+### Changed
+
+- **Breaking:** `invalid_argument` repairs no longer silently drop an
+  unusable optional value (which applied its default — e.g. a bad `refresh`
+  became `refresh=false`). Such errors carry no `repair`; `details.allowed`
+  gives the argument's published type and bounds. Clamped values are
+  disclosed in `details.repair_changes`.
+- **Breaking:** `station_id` is validated strictly: `true`, `"1"` and `1.0`
+  are rejected instead of being coerced.
+- **Breaking:** forecast `truncated` now also flags an upstream shortfall
+  against the default depth (6 hourly / 2 daily) when an axis is omitted.
+- Station details keep `device_id` on each capability so it can be joined to
+  its device. Output schemas no longer advertise fields every response
+  strips (`created_epoch`, `share_with_*`, `icon`, `outdoor_keys`, ...),
+  shrinking `tools/list`.
+- Disk-cached station data is no longer re-promoted into memory past
+  `WEATHERFLOW_DISK_CACHE_TTL`.
+- `tempest_get_observation` documents which pressure fields need
+  `detailed=true`.
 
 ### Fixed
 

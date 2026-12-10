@@ -167,22 +167,26 @@ async def test_out_of_range_hours_repairs_to_bound_preserving_intent():
         "tool": "tempest_get_forecast",
         "arguments": {"station_id": 1, "detailed": True, "hours": 48},
     }
+    # The clamp changes the request, so it is disclosed, not silent.
+    assert payload["details"]["repair_changes"] == [
+        {"argument": "hours", "repair_value": 48, "requested": 100}
+    ]
 
 
 async def test_below_minimum_hours_repairs_to_lower_bound():
-    payload, _ = await _call("tempest_get_forecast", {"station_id": 1, "hours": 0})
-    assert payload["repair"]["arguments"] == {"station_id": 1, "hours": 1}
+    payload, _ = await _call("tempest_get_forecast", {"station_id": 1, "hours": -1})
+    assert payload["repair"]["arguments"] == {"station_id": 1, "hours": 0}
 
 
 async def test_repair_fixes_every_invalid_argument_at_once():
     # Pydantic reports both errors; a repair that fixed only `hours` would
     # hand the agent a retry that fails again on `days`.
-    payload, _ = await _call("tempest_get_forecast", {"station_id": 1, "hours": 100, "days": 0})
+    payload, _ = await _call("tempest_get_forecast", {"station_id": 1, "hours": 100, "days": -1})
     assert payload["details"]["error_count"] == 2
     assert payload["repair"] == {
         "next_step": "retry_with_corrected_arguments",
         "tool": "tempest_get_forecast",
-        "arguments": {"station_id": 1, "hours": 48, "days": 1},
+        "arguments": {"station_id": 1, "hours": 48, "days": 0},
     }
 
 
@@ -196,13 +200,21 @@ async def test_bad_station_id_repairs_via_station_lookup():
         }
 
 
-async def test_unparseable_optional_argument_repairs_by_omission():
+async def test_unparseable_optional_argument_gets_allowed_values_not_repair():
+    # Dropping the value would silently apply the default; the agent must
+    # choose a valid value itself.
     payload, _ = await _call("tempest_get_forecast", {"station_id": 1, "hours": "abc"})
-    assert payload["repair"] == {
-        "next_step": "retry_without_invalid_arguments",
-        "tool": "tempest_get_forecast",
-        "arguments": {"station_id": 1},
+    assert "repair" not in payload
+    assert payload["details"]["allowed"] == {
+        "hours": {"type": "integer", "minimum": 0, "maximum": 48}
     }
+
+
+async def test_unusable_refresh_is_not_silently_dropped():
+    # refresh="latest" dropped would replay as refresh=false and serve cache.
+    payload, _ = await _call("tempest_get_observation", {"station_id": 1, "refresh": "latest"})
+    assert "repair" not in payload
+    assert payload["details"]["allowed"] == {"refresh": {"type": "boolean"}}
 
 
 async def test_repair_never_carries_unknown_or_string_arguments():
@@ -230,16 +242,14 @@ async def test_numeric_unknown_argument_value_not_reflected():
     }
 
 
-async def test_repair_keeps_lax_coerced_required_argument_typed():
-    # F-1: station_id "1" passed lax validation; dropping it would hand the
-    # agent a retry certain to fail on the missing required argument.
-    payload, _ = await _call("tempest_get_forecast", {"station_id": "1", "hours": 100})
-    assert payload["repair"] == {
-        "next_step": "retry_with_corrected_arguments",
-        "tool": "tempest_get_forecast",
-        "arguments": {"station_id": 1, "hours": 48},
-    }
-    assert isinstance(payload["repair"]["arguments"]["station_id"], int)
+async def test_non_integer_station_id_is_rejected_strictly():
+    # station_id is strict: true would otherwise coerce to station 1 and "1"
+    # would pass despite the published integer schema.
+    for bad in (True, "1", 1.0):
+        payload, _ = await _call("tempest_get_forecast", {"station_id": bad})
+        assert payload["code"] == "invalid_argument"
+        assert payload["field"] == "station_id"
+        assert payload["repair"]["tool"] == "tempest_get_stations"
 
 
 async def test_repair_keeps_lax_coerced_boolean_argument():
@@ -317,11 +327,9 @@ async def test_combined_unknown_and_invalid_drop_uses_invalid_label():
     payload, _ = await _call(
         "tempest_get_forecast", {"station_id": 1, "detailed": "maybe", "zzz": 2}
     )
-    assert payload["repair"] == {
-        "next_step": "retry_without_invalid_arguments",
-        "tool": "tempest_get_forecast",
-        "arguments": {"station_id": 1},
-    }
+    assert "repair" not in payload
+    assert payload["details"]["allowed"] == {"detailed": {"type": "boolean"}}
+    assert payload["details"]["unknown_argument"] == "zzz"
 
 
 async def test_secret_shaped_unknown_argument_name_is_redacted():
@@ -342,3 +350,15 @@ async def test_parameter_shaped_unknown_argument_name_is_still_reported():
     # A plausible typo keeps its diagnostic value.
     payload, _ = await _call("tempest_get_observation", {"station": 1})
     assert payload["details"]["unknown_argument"] == "station"
+
+
+async def test_unknown_tool_gets_structured_envelope():
+    # A stale or mistyped tool name must not fall back to FastMCP's plain text.
+    payload, text = await _call("tempest_get_weather_sk-secret", {})
+    assert payload["code"] == "unknown_tool"
+    assert payload["repair"] == {
+        "next_step": "list_tools",
+        "tool": "tempest_get_capabilities",
+        "arguments": {},
+    }
+    assert "sk-secret" not in text

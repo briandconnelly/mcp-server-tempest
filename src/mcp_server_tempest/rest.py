@@ -133,8 +133,12 @@ def _translate_response_error(
             return WeatherFlowError(
                 code=ErrorCode.AUTH_FORBIDDEN,
                 message="Token does not have access to this station.",
-                hint="Verify station ownership.",
-                repair=list_stations_repair(),
+                hint=(
+                    "Call tempest_get_stations(refresh=true). If the fresh list still "
+                    "contains this station_id, stop and report the access problem to "
+                    "the user."
+                ),
+                repair=list_stations_repair(refresh=True),
                 details={"upstream_status": 403, "operation": operation},
             )
         return WeatherFlowError(
@@ -148,10 +152,13 @@ def _translate_response_error(
             return WeatherFlowError(
                 code=ErrorCode.STATION_NOT_FOUND,
                 message="Station not found.",
-                hint="Call tempest_get_stations to list valid station_ids.",
+                hint=(
+                    "Call tempest_get_stations(refresh=true). If the fresh list still "
+                    "contains this station_id, stop and report the problem to the user."
+                ),
                 field_name="station_id",
                 value=station_id,
-                repair=list_stations_repair(),
+                repair=list_stations_repair(refresh=True),
                 details={"upstream_status": 404, "operation": operation},
             )
         return WeatherFlowError(
@@ -250,10 +257,13 @@ async def api_get_station_id(station_id: int, token: str) -> dict:
         raise WeatherFlowError(
             code=ErrorCode.STATION_NOT_FOUND,
             message="Station not found.",
-            hint="Call tempest_get_stations to list valid station_ids.",
+            hint=(
+                "Call tempest_get_stations(refresh=true). If the fresh list still "
+                "contains this station_id, stop and report the problem to the user."
+            ),
             field_name="station_id",
             value=station_id,
-            repair=list_stations_repair(),
+            repair=list_stations_repair(refresh=True),
             # No upstream_status — the API returned 200 with an empty list.
             details={"operation": "station"},
         )

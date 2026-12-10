@@ -21,6 +21,8 @@ class ErrorCode(StrEnum):
     # client sent a malformed argument (caught at the schema boundary by the
     # contract middleware before the tool body runs)
     INVALID_ARGUMENT = "invalid_argument"
+    # the called tool name is not registered (stale or mistyped name)
+    UNKNOWN_TOOL = "unknown_tool"
     STATION_NOT_FOUND = "station_not_found"
     RATE_LIMITED = "rate_limited"
     # retryable: upstream is healthy-ish, just temporarily unreachable
@@ -84,8 +86,14 @@ def repair_call(
     return {"next_step": next_step, "tool": tool, "arguments": dict(arguments or {})}
 
 
-def list_stations_repair() -> dict[str, Any]:
-    """The station_id is unknown or wrong: discover valid ones first."""
+def list_stations_repair(*, refresh: bool = False) -> dict[str, Any]:
+    """The station_id is unknown or wrong: discover valid ones first.
+
+    refresh=True when WeatherFlow itself rejected the station (404/403/empty):
+    a cached station list could otherwise hand back the rejected id.
+    """
+    if refresh:
+        return repair_call("refresh_station_list", "tempest_get_stations", {"refresh": True})
     return repair_call("list_stations", "tempest_get_stations")
 
 

@@ -1187,7 +1187,10 @@ class TestCapabilitiesFieldSplit:
         detailed = {**SAMPLE_SINGLE_STATION_DATA, "capabilities": [SAMPLE_STATION_CAPABILITY]}
         with patch("mcp_server_tempest.server.api_get_station_id", return_value=detailed):
             result = _structured(await get_station_details(station_id=12345, ctx=mock_ctx))
-        assert result["capabilities"] == [{"capability": "uv", "environment": "outdoor"}]
+        # device_id is kept so a capability can be joined to its device.
+        assert result["capabilities"] == [
+            {"capability": "uv", "device_id": 1, "environment": "outdoor"}
+        ]
 
     def test_prune_unreferenced_defs_keeps_transitively_reachable(self):
         """Reachability is transitive: a def referenced only by another
@@ -2306,3 +2309,79 @@ class TestReview3Fields:
             result = await get_observation(station_id=12345, detailed=detailed, ctx=mock_ctx)
         assert result.is_error is not True
         assert result.structured_content["obs"][0]["wind_direction_cardinal"] == "N"
+
+
+# -- Agent-friendliness review fixes --
+
+
+@pytest.mark.usefixtures("_set_token")
+class TestReviewFixes:
+    async def test_stations_refresh_bypasses_cache(self, mock_ctx):
+        cache["stations"] = "stale"
+        with patch(
+            "mcp_server_tempest.server.api_get_stations",
+            return_value=SAMPLE_STATION_DATA,
+        ) as api:
+            result = _structured(await get_stations(refresh=True, ctx=mock_ctx))
+        api.assert_awaited_once()
+        assert result["stations"][0]["station_id"] == 12345
+
+    async def test_station_details_refresh_bypasses_cache(self, mock_ctx):
+        cache["station_id_12345"] = "stale"
+        with patch(
+            "mcp_server_tempest.server.api_get_station_id",
+            return_value=SAMPLE_STATION_DATA["stations"][0],
+        ) as api:
+            await get_station_details(station_id=12345, refresh=True, ctx=mock_ctx)
+        api.assert_awaited_once()
+
+    async def test_disk_hit_near_expiry_is_not_promoted(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "mcp_server_tempest.cache.user_cache_dir", lambda app_name: str(tmp_path)
+        )
+        from mcp_server_tempest.models import StationsResponse
+
+        dc = DiskCache(token="test-token", ttl=3600)
+        model = StationsResponse(**SAMPLE_STATION_DATA)
+        # 1s of disk life left: promoting would extend it by a full memory TTL.
+        server_module._promote_disk_hit(dc, "stations", model, server_module._now() - 3599)
+        assert "stations" not in cache
+        server_module._promote_disk_hit(dc, "stations", model, server_module._now())
+        assert "stations" in cache
+
+    async def test_default_forecast_shortfall_is_truncated(self, mock_ctx):
+        short = {
+            **SAMPLE_FORECAST_DATA,
+            "forecast": {
+                "daily": [_make_daily_forecast(1)],
+                "hourly": [_make_hourly_forecast(h) for h in range(3)],
+            },
+        }
+        with patch("mcp_server_tempest.server.api_get_forecast", return_value=short):
+            result = _structured(await get_forecast(station_id=12345, ctx=mock_ctx))
+        assert result["truncated"] is True
+        assert "default_hours=6" in result["truncation_hint"]
+        assert "default_days=2" in result["truncation_hint"]
+        assert "requested_hours" not in result
+
+    async def test_zero_skips_a_forecast_series(self, mock_ctx):
+        with patch("mcp_server_tempest.server.api_get_forecast", return_value=SAMPLE_FORECAST_DATA):
+            result = _structured(
+                await get_forecast(station_id=12345, hours=0, days=10, ctx=mock_ctx)
+            )
+        assert result["forecast"]["hourly"] == []
+        assert result["returned_days"] == 10
+        assert result["truncated"] is False
+
+    async def test_observation_available_flag(self, mock_ctx):
+        for data, expected in (
+            (SAMPLE_OBSERVATION_DATA, True),
+            ({**SAMPLE_OBSERVATION_DATA, "obs": []}, False),
+        ):
+            cache.clear()
+            with patch("mcp_server_tempest.server.api_get_observation", return_value=data):
+                for detailed in (False, True):
+                    result = _structured(
+                        await get_observation(station_id=12345, detailed=detailed, ctx=mock_ctx)
+                    )
+                    assert result["observation_available"] is expected
