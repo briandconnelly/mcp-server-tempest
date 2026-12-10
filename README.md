@@ -101,7 +101,7 @@ launch — no separate Python install is required.
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|
 | `WEATHERFLOW_API_TOKEN` | Your WeatherFlow API token | - | ✅ Yes |
-| `WEATHERFLOW_CACHE_TTL` | In-memory cache TTL in seconds | 300 | No |
+| `WEATHERFLOW_CACHE_TTL` | In-memory cache TTL in seconds (`0` disables the in-memory cache) | 300 | No |
 | `WEATHERFLOW_CACHE_SIZE` | Maximum in-memory cache entries | 100 | No |
 | `WEATHERFLOW_DISK_CACHE_TTL` | Disk cache TTL in seconds | 86400 | No |
 
@@ -114,7 +114,9 @@ The server caches responses in two layers:
 - **On disk** (`WEATHERFLOW_DISK_CACHE_TTL`, default 24h): `tempest_get_stations` and
   `tempest_get_station_details` only. Stored under
   `platformdirs.user_cache_dir("mcp-server-tempest")` in a per-token
-  (hash-keyed) subdirectory.
+  (hash-keyed) subdirectory. The disk cache is best-effort: if that directory
+  can't be created (read-only or unavailable), the server logs one warning and
+  runs with the in-memory cache only.
 
 To bypass the cache for current data, pass `refresh=true` to
 `tempest_get_observation` or `tempest_get_forecast`. Station data has no

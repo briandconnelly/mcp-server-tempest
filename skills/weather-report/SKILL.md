@@ -241,7 +241,9 @@ Include the guidance below when the user asks about gardening, plants, or yard w
 
 ## Lightning Risk Assessment
 
-Use `lightning_strike_count`, `lightning_strike_count_last_1hr`, `lightning_strike_count_last_3hr`, `lightning_strike_last_distance` (in the result's `units.units_distance`; km for observations), and `lightning_strike_last_at`:
+Use `lightning_strike_count`, `lightning_strike_count_last_1hr`, `lightning_strike_count_last_3hr`, `lightning_strike_last_distance` (in the result's `units.units_distance`; km for observations), and `lightning_strike_last_at`.
+An observation omits any reading the station did not report, so a missing count is unknown, not zero: say lightning data is unavailable rather than "no lightning".
+A present `0` means zero strikes detected in that interval.
 
 - **No risk**: Zero strikes in the last 3 hours.
 - **Distant activity**: Strikes detected but >30 km away.
