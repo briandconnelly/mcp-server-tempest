@@ -398,8 +398,8 @@ REQUIRED:
   `observed_at`, not `retrieved_at`; `observation_available: false` means
   no current reading.
 - On an error, branch on `code`. Call `repair`'s `tool` with its `arguments`
-  (check details.repair_changes for clamped values); with no `repair`, pick
-  a value from details.allowed. `temporary: true`: retry after
+  (check details.repair_changes for clamped values). If details.allowed is
+  present, pick a value from it; otherwise follow `hint`. `temporary: true`: retry after
   `retry_after_ms` (null: back off). If a refreshed station list still has a
   rejected station_id, stop and tell the user.
 - Weather is cached up to WEATHERFLOW_CACHE_TTL (default 300s), station data
