@@ -96,6 +96,7 @@ Before interpreting sensor values, check:
   `retrieved_at` (RFC 3339 UTC, in every fetching result) is when the data was fetched upstream; compare it with the current time to see how long the result has been served from cache.
   Use it to tell the user why data is old, and re-fetch with `refresh=true` if a cached result is the problem.
   If your client shows result `_meta`, `_meta["net.bconnelly.tempest/fetch"].cache` also names the source (`miss`, `memory`, or `disk`); many clients do not, so never depend on it.
+- **No current reading**: If an observation has `observation_available: false` (empty `obs`), say the station has no current data rather than reporting conditions; judge a reading's age by `observed_at`, not `retrieved_at`.
 - **Missing or null fields**: Concise (default) responses omit null-valued optional fields, so an absent field is not an error.
   Some metrics (WBGT, delta-T, air density) are only computed under certain conditions.
   If a metric you need is missing from an observation, re-fetch it with `detailed=true`; if it is still null, skip it rather than reporting "null."
@@ -106,16 +107,18 @@ Before interpreting sensor values, check:
 ## Handling Tool Errors
 
 When a tool call fails, the server returns an error result instead of weather data: a flat JSON object carrying a `code`, a human-readable `message`, a boolean `temporary` flag, and a `request_id`, plus optional `hint`, `field`, `value`, `repair`, `retry_after_ms`, and `details`.
-When `repair` is present, it is a ready-made retry: call `repair.tool` with `repair.arguments` exactly.
+When `repair` is present, it is a ready-made retry: call `repair.tool` with `repair.arguments` exactly — but if `details.repair_changes` shows a clamped value (e.g. `hours` 100 → 48), tell the user about the narrower range.
 Translate it into plain language for the user — never surface the raw JSON.
 Act on the `code`:
 
-- `auth_missing`, `auth_invalid`, `auth_forbidden`: the `WEATHERFLOW_API_TOKEN` is missing, wrong, or lacks access.
+- `auth_forbidden` with a `repair`: the token lost access to that station; follow the repair (`tempest_get_stations(refresh=true)`) as for `station_not_found` below.
+- `auth_missing`, `auth_invalid`, `auth_forbidden` without a `repair`: the `WEATHERFLOW_API_TOKEN` is missing, wrong, or lacks access.
   Not retryable — tell the user to check their token configuration.
 - `invalid_argument`: a malformed argument was sent.
-  `field` names the offending parameter (an unrecognized argument is named in `details.unknown_argument` instead); follow `repair` to retry once, or correct the call yourself if no `repair` is present.
+  `field` names the offending parameter (an unrecognized argument is named in `details.unknown_argument` instead); follow `repair` to retry once, or, if no `repair` is present, pick a valid value from `details.allowed` that matches the user's intent.
 - `station_not_found`: the station id is unknown.
-  Re-resolve with `tempest_get_stations` (its `repair` points there) rather than retrying the same id.
+  Re-resolve with `tempest_get_stations(refresh=true)` (its `repair` points there) rather than retrying the same id; if the fresh list still contains that id, stop and tell the user.
+- `unknown_tool`: the tool name is stale or mistyped; re-read the tool list and pick a listed tool.
 - `rate_limited`, `upstream_unavailable`: `temporary` is true.
   Back off briefly (honor `retry_after_ms` if present), retry once, and if it still fails tell the user the service is briefly unavailable and to try again shortly.
 - `upstream_invalid_response`, `internal_error`: not retryable.

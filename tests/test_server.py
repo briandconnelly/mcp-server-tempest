@@ -331,6 +331,7 @@ class TestGetStationsData:
 
     async def test_returns_cached_data(self, mock_ctx, caplog):
         cache["stations"] = "cached_value"
+        server_module._fetch_times["stations"] = server_module._now()
         with caplog.at_level(logging.DEBUG, logger="mcp_server_tempest.server"):
             result = (await _get_stations_data(mock_ctx, use_cache=True)).data
         assert result == "cached_value"
@@ -369,12 +370,15 @@ class TestGetStationDetailsData:
 
     async def test_returns_cached_data(self, mock_ctx):
         cache["station_id_12345"] = "cached_station"
+        server_module._fetch_times["station_id_12345"] = server_module._now()
         result = (await _get_station_details_data(12345, mock_ctx, use_cache=True)).data
         assert result == "cached_station"
 
     async def test_different_station_ids_cached_separately(self, mock_ctx):
         cache["station_id_111"] = "station_a"
         cache["station_id_222"] = "station_b"
+        for key in ("station_id_111", "station_id_222"):
+            server_module._fetch_times[key] = server_module._now()
         result_a = (await _get_station_details_data(111, mock_ctx, use_cache=True)).data
         result_b = (await _get_station_details_data(222, mock_ctx, use_cache=True)).data
         assert result_a == "station_a"
@@ -1187,7 +1191,10 @@ class TestCapabilitiesFieldSplit:
         detailed = {**SAMPLE_SINGLE_STATION_DATA, "capabilities": [SAMPLE_STATION_CAPABILITY]}
         with patch("mcp_server_tempest.server.api_get_station_id", return_value=detailed):
             result = _structured(await get_station_details(station_id=12345, ctx=mock_ctx))
-        assert result["capabilities"] == [{"capability": "uv", "environment": "outdoor"}]
+        # device_id is kept so a capability can be joined to its device.
+        assert result["capabilities"] == [
+            {"capability": "uv", "device_id": 1, "environment": "outdoor"}
+        ]
 
     def test_prune_unreferenced_defs_keeps_transitively_reachable(self):
         """Reachability is transitive: a def referenced only by another
@@ -2306,3 +2313,122 @@ class TestReview3Fields:
             result = await get_observation(station_id=12345, detailed=detailed, ctx=mock_ctx)
         assert result.is_error is not True
         assert result.structured_content["obs"][0]["wind_direction_cardinal"] == "N"
+
+
+# -- Agent-friendliness review fixes --
+
+
+@pytest.mark.usefixtures("_set_token")
+class TestReviewFixes:
+    async def test_stations_refresh_bypasses_cache(self, mock_ctx):
+        cache["stations"] = "stale"
+        with patch(
+            "mcp_server_tempest.server.api_get_stations",
+            return_value=SAMPLE_STATION_DATA,
+        ) as api:
+            result = _structured(await get_stations(refresh=True, ctx=mock_ctx))
+        api.assert_awaited_once()
+        assert result["stations"][0]["station_id"] == 12345
+
+    async def test_station_details_refresh_bypasses_cache(self, mock_ctx):
+        cache["station_id_12345"] = "stale"
+        with patch(
+            "mcp_server_tempest.server.api_get_station_id",
+            return_value=SAMPLE_STATION_DATA["stations"][0],
+        ) as api:
+            await get_station_details(station_id=12345, refresh=True, ctx=mock_ctx)
+        api.assert_awaited_once()
+
+    async def test_station_memory_hit_respects_station_ttl(self, mock_ctx, monkeypatch):
+        # Memory TTL (300s) longer than the station bound (60s): an entry
+        # fetched 120s ago must not be served from memory.
+        monkeypatch.setenv("WEATHERFLOW_DISK_CACHE_TTL", "60")
+        cache["stations"] = "stale"
+        server_module._fetch_times["stations"] = server_module._now() - 120
+        with patch(
+            "mcp_server_tempest.server.api_get_stations",
+            return_value=SAMPLE_STATION_DATA,
+        ) as api:
+            result = (await _get_stations_data(mock_ctx)).data
+        api.assert_awaited_once()
+        assert result.stations[0].station_id == 12345
+        # Within the bound, the memory entry is used.
+        cache["stations"] = "fresh"
+        server_module._fetch_times["stations"] = server_module._now() - 10
+        assert (await _get_stations_data(mock_ctx)).data == "fresh"
+
+    async def test_station_refresh_bypasses_disk(self, mock_ctx, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "mcp_server_tempest.cache.user_cache_dir", lambda app_name: str(tmp_path)
+        )
+        from mcp_server_tempest.models import StationResponse, StationsResponse
+
+        dc = DiskCache(token="test-token", ttl=3600)
+        disk_stations = StationsResponse(**SAMPLE_STATION_DATA)
+        dc.set("stations", disk_stations)
+        dc.set("station_id_12345", StationResponse(**SAMPLE_STATION_DATA["stations"][0]))
+        with (
+            patch.object(server_module, "_get_disk_cache", return_value=dc),
+            patch(
+                "mcp_server_tempest.server.api_get_stations",
+                return_value=SAMPLE_STATION_DATA,
+            ) as api_list,
+            patch(
+                "mcp_server_tempest.server.api_get_station_id",
+                return_value=SAMPLE_STATION_DATA["stations"][0],
+            ) as api_one,
+        ):
+            # An ordinary call is served from disk ...
+            await get_stations(ctx=mock_ctx)
+            await get_station_details(station_id=12345, ctx=mock_ctx)
+            api_list.assert_not_awaited()
+            api_one.assert_not_awaited()
+            # ... refresh=true goes upstream despite the disk entry.
+            await get_stations(refresh=True, ctx=mock_ctx)
+            await get_station_details(station_id=12345, refresh=True, ctx=mock_ctx)
+            api_list.assert_awaited_once()
+            api_one.assert_awaited_once()
+
+    async def test_capability_without_device_id_parses(self, mock_ctx):
+        cap = {k: v for k, v in SAMPLE_STATION_CAPABILITY.items() if k != "device_id"}
+        detailed = {**SAMPLE_SINGLE_STATION_DATA, "capabilities": [cap]}
+        with patch("mcp_server_tempest.server.api_get_station_id", return_value=detailed):
+            result = _structured(await get_station_details(station_id=12345, ctx=mock_ctx))
+        assert result["capabilities"][0]["capability"] == "uv"
+
+    async def test_default_forecast_shortfall_is_truncated(self, mock_ctx):
+        short = {
+            **SAMPLE_FORECAST_DATA,
+            "forecast": {
+                "daily": [_make_daily_forecast(1)],
+                "hourly": [_make_hourly_forecast(h) for h in range(3)],
+            },
+        }
+        with patch("mcp_server_tempest.server.api_get_forecast", return_value=short):
+            result = _structured(await get_forecast(station_id=12345, ctx=mock_ctx))
+        assert result["truncated"] is True
+        assert "default_hours=6" in result["truncation_hint"]
+        assert "default_days=2" in result["truncation_hint"]
+        assert "requested_hours" not in result
+
+    async def test_zero_skips_a_forecast_series(self, mock_ctx):
+        with patch("mcp_server_tempest.server.api_get_forecast", return_value=SAMPLE_FORECAST_DATA):
+            result = _structured(
+                await get_forecast(station_id=12345, hours=0, days=10, ctx=mock_ctx)
+            )
+        assert result["forecast"]["hourly"] == []
+        assert result["returned_days"] == 10
+        assert result["truncated"] is False
+
+    async def test_observation_available_flag(self, mock_ctx):
+        for data, expected in (
+            (SAMPLE_OBSERVATION_DATA, True),
+            ({**SAMPLE_OBSERVATION_DATA, "obs": []}, False),
+        ):
+            cache.clear()
+            with patch("mcp_server_tempest.server.api_get_observation", return_value=data):
+                for detailed in (False, True):
+                    result = _structured(
+                        await get_observation(station_id=12345, detailed=detailed, ctx=mock_ctx)
+                    )
+                    assert result["observation_available"] is expected

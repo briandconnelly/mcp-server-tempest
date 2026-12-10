@@ -27,7 +27,8 @@ Never classify cloudiness from raw solar radiation thresholds alone.
 2. Call `tempest_get_observation(station_id, detailed=true)`.
    Detailed mode is required: the concise response omits `station_pressure`.
    Needed fields: `timestamp` (epoch; `observed_at` is the same instant in RFC 3339 UTC), `solar_radiation`, `precip`, and `station_pressure` (or `barometric_pressure` — on Tempest both are the station-level value).
-   If `solar_radiation` is absent even in the detailed response, the sensor is not reporting — say so and stop.
+   If `observation_available` is false (`obs` is empty), the station has no current reading — say so and stop.
+   Otherwise, if `solar_radiation` is absent even in the detailed response, the sensor is not reporting — say so and stop.
    Readings the station did not report are omitted, not zeroed: if `precip` is absent, say rain could not be checked rather than treating it as dry; if no pressure field is present, omit `--pressure`.
    On tool errors, follow the weather-report skill's error-handling rules: retry once when the error's `temporary` flag is true (honoring `retry_after_ms`); otherwise report the failure in plain language.
 3. Check freshness: compute the observation's age from its `timestamp` / `observed_at` — a fresh fetch can still return an old last-known reading from an offline station.

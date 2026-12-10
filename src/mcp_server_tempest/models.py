@@ -189,7 +189,7 @@ class StationCapability(BaseModel):
     """Station measurement capability"""
 
     capability: str
-    device_id: int
+    device_id: int | None = None
     environment: Environment
     agl: float | None = Field(None, description="Height above ground level in meters")
     show_precip_final: bool | None = None
@@ -509,10 +509,9 @@ class ForecastResponse(BaseModel):
     truncated: bool = Field(
         default=False,
         description=(
-            "True iff fewer entries were returned than the agent EXPLICITLY "
-            "requested (returned_hours < requested_hours or returned_days < "
-            "requested_days). A plain call that omits hours/days is never "
-            "truncated. The only cause is an upstream shortfall: explicit "
+            "True iff fewer entries were returned than the effective target: "
+            "the explicit hours/days, or the default depth (6 hourly / 2 daily) "
+            "for an omitted axis. The only cause is an upstream shortfall: "
             "hours/days are honored as given in both summary and detailed "
             "modes, so no server-side cap can clip them."
         ),
@@ -535,7 +534,7 @@ class ForecastResponse(BaseModel):
         default=None,
         description=(
             "Factual note, present only when truncated=true; states how many "
-            "entries upstream supplied versus the explicit request. Not a "
+            "entries upstream supplied versus the requested or default count. Not a "
             "repair — the missing entries do not exist upstream."
         ),
     )
@@ -552,6 +551,14 @@ class ObservationResponse(BaseModel):
 
     outdoor_keys: list[str] = Field(description="List of available outdoor measurement field names")
     obs: list[WeatherObservation]
+    observation_available: bool = Field(
+        default=False,
+        description=(
+            "False when the station returned no current reading (`obs` is "
+            "empty): report that no current data is available rather than "
+            "conditions. Judge a reading's age by `observed_at`."
+        ),
+    )
     station_id: int
     station_name: str = Field(examples=["Seattle"])
     public_name: str = Field(

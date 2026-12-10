@@ -15,6 +15,7 @@ class TestErrorCode:
             "auth_invalid",
             "auth_forbidden",
             "invalid_argument",
+            "unknown_tool",
             "station_not_found",
             "rate_limited",
             "upstream_unavailable",

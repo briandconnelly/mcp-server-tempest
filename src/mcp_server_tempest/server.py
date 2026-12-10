@@ -63,7 +63,7 @@ from jsonschema import Draft202012Validator
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
 from pydantic import BaseModel, Field, ValidationError
 
-from .cache import DiskCache
+from .cache import DISK_CACHE_TTL_DEFAULT, DiskCache
 from .errors import ErrorCode, WeatherFlowError, _new_request_id
 from .middleware import JSON_SCHEMA_DIALECT, TempestContractMiddleware
 from .models import (
@@ -281,6 +281,47 @@ def _meta_for(fetched: Fetched) -> dict:
 
 disk_cache: DiskCache | None = None
 
+
+def _station_ttl() -> int:
+    """WEATHERFLOW_DISK_CACHE_TTL: the freshness bound advertised for station
+    data, whichever cache layer serves it (same parsing as DiskCache)."""
+    dc = disk_cache
+    if dc is not None:
+        return dc.ttl
+    return _int_env("WEATHERFLOW_DISK_CACHE_TTL", DISK_CACHE_TTL_DEFAULT)
+
+
+def _promote_disk_hit(dc: DiskCache, key: str, model: Any, ts: float) -> None:
+    """Copy a disk-cache hit into the in-memory cache. Its original fetch time
+    travels with it, so _fresh_station_hit still enforces the station bound."""
+    cache[key] = model
+    _fetch_times[key] = ts
+
+
+def _fresh_station_hit(key: str) -> bool:
+    """True when the in-memory station entry is within the station bound.
+
+    The memory cache's own TTL (WEATHERFLOW_CACHE_TTL) can exceed
+    WEATHERFLOW_DISK_CACHE_TTL, and a disk hit promoted near its expiry would
+    otherwise live a further memory TTL — either way station data could be
+    served older than advertised. Age is measured from the upstream fetch.
+    """
+    if key not in cache:
+        return False
+    ts = _fetch_times.get(key)
+    return ts is not None and _now() - ts <= _station_ttl()
+
+
+_DEFAULT_FORECAST_HOURS = 6
+_DEFAULT_FORECAST_DAYS = 2
+
+_STATION_REFRESH_DESCRIPTION = (
+    "If true, bypass the server's memory and disk caches and fetch the "
+    "station list/record fresh from WeatherFlow. Omit to accept cached station "
+    "data up to WEATHERFLOW_DISK_CACHE_TTL old (default 24h). Use after a "
+    "station_not_found or auth_forbidden error, whose repair sets it."
+)
+
 # Set once DiskCache construction has failed, so the server runs memory-only for
 # the rest of the process and warns exactly once instead of on every call.
 _disk_cache_unavailable = False
@@ -325,8 +366,7 @@ async def lifespan(server: FastMCP) -> AsyncGenerator[None]:
             hit = dc.get_with_age("stations", StationsResponse)
             if hit is not None:
                 model, ts = hit
-                cache["stations"] = model
-                _fetch_times["stations"] = ts
+                _promote_disk_hit(dc, "stations", model, ts)
                 logger.info(
                     "Pre-warmed stations cache from disk (%d stations)",
                     len(model.stations),
@@ -344,26 +384,27 @@ tempest_get_capabilities) for the full contract.
 DO NOT USE for:
 - Locations away from the user's station, or general/global weather —
   use a public weather API
-- Air quality, pollen, smoke index — not provided
-- Severe-weather alerts, radar imagery, watches/warnings — not provided
+- Air quality, pollen, smoke index; severe-weather alerts, radar,
+  watches/warnings — not provided
 - Historical analysis beyond what the live API returns (no archive)
 
 REQUIRED:
 - Never guess a station_id. Without one, call tempest_get_stations first;
   if it returns exactly one station, use it without asking.
-- Each observation/forecast result's `units` describes its values
-  (observations are always metric). `station_units` (observation results
-  only) is the owner's display preference, NOT the values' units: convert to
-  it when presenting. Never assume °F/mph.
-- Prefer the RFC3339 `*_at` fields (observed_at, sunset_at, retrieved_at,
-  ...) over raw epoch seconds for times and ages.
-- On an error, branch on `code`. When `repair` is present, call its `tool`
-  with its `arguments`. `temporary: true` means the same call may succeed
-  after `retry_after_ms` (null: back off).
-- Observation/forecast results may be cached up to WEATHERFLOW_CACHE_TTL
-  (default 300s), station data up to WEATHERFLOW_DISK_CACHE_TTL (default 24h).
-  Pass refresh=true to tempest_get_observation or tempest_get_forecast when
-  the user needs the latest reading.
+- A result's `units` describes its values (observations: always metric).
+  `station_units` (observations only) is the owner's display preference,
+  NOT the values' units: convert to it when presenting. Never assume °F/mph.
+- Prefer RFC3339 `*_at` fields over epoch seconds. A reading's age is
+  `observed_at`, not `retrieved_at`; `observation_available: false` means
+  no current reading.
+- On an error, branch on `code`. Call `repair`'s `tool` with its `arguments`
+  (check details.repair_changes for clamped values). If details.allowed is
+  present, pick a value from it; otherwise follow `hint`. `temporary: true`: retry after
+  `retry_after_ms` (null: back off). If a refreshed station list still has a
+  rejected station_id, stop and tell the user.
+- Weather is cached up to WEATHERFLOW_CACHE_TTL (default 300s), station data
+  up to WEATHERFLOW_DISK_CACHE_TTL (24h); refresh=true (any data tool)
+  bypasses it.
 
 TOOL SELECTION:
 - "List my stations / what can they measure" -> tempest_get_stations
@@ -387,11 +428,13 @@ NOTES:
   `capabilities` list, which adds each sensor's indoor/outdoor environment.
 - tempest_get_forecast also returns a current snapshot, but
   tempest_get_observation is lighter for current-only questions.
-- tempest_get_forecast returns 6 hourly / 2 daily unless you pass hours/days.
-  Entry counts come from hours/days alone; detailed=True adds field density
-  (null fields, station coordinates) and never changes how many entries come
-  back. The response carries `truncated`, `requested_*`, `returned_*`, and
-  `truncation_hint` so clients can detect an upstream shortfall structurally.
+- tempest_get_forecast returns 6 hourly / 2 daily unless you pass hours/days;
+  0 skips a series. Entry counts come from hours/days alone; detailed=True
+  adds field density (null fields, station coordinates) and never changes how
+  many entries come back. `truncated` (with `truncation_hint`) flags an
+  upstream shortfall against the requested or default count.
+- tempest_get_observation's summary has sea_level_pressure; station_pressure
+  and barometric_pressure need detailed=True.
 
 AMBIENT STATE (affects freshness and cache repair):
 - WEATHERFLOW_CACHE_TTL (default 300s) and WEATHERFLOW_CACHE_SIZE
@@ -402,9 +445,8 @@ AMBIENT STATE (affects freshness and cache repair):
   restarts; per-token subdirectory (hash-keyed for account isolation) under
   platformdirs.user_cache_dir("mcp-server-tempest"). Best-effort: skipped
   if that directory is unavailable.
-- refresh=true bypasses the cache for observation/forecast. Station data has
-  no refresh argument: restart the server (clears in-memory) or delete the
-  cache directory above (clears disk).
+- refresh=true bypasses the cache: memory for observation/forecast, memory
+  and disk for tempest_get_stations / tempest_get_station_details.
 - tools/list, resources/list, resources/templates/list and resources/read
   results carry a public cache hint (ttlMs={list_ttl_ms}) on 2026-07-28 and
   later. Tool-call results are never cacheable.
@@ -707,26 +749,28 @@ def _stamp_retrieved_at(result: dict, fetched: Fetched) -> dict:
 _STATIONS_SCHEMA = _with_retrieved_at(
     _relaxed_schema(
         StationsResponse,
-        {
-            "WeatherStation": {
-                "created_epoch",
-                "last_modified_epoch",
-            },
+        {},
+        # Every field the handler always strips is omitted, not merely made
+        # optional, so the schema never advertises data the tool cannot return.
+        omitted_fields={
+            "WeatherStation": {"capabilities", "created_epoch", "last_modified_epoch"},
             "StationMeta": {"share_with_wf", "share_with_wu"},
             "StationItem": {"station_item_id", "location_id", "location_item_id"},
         },
-        omitted_fields={"WeatherStation": {"capabilities"}},
     )
 )
 
 _STATION_SCHEMA = _with_retrieved_at(
     _relaxed_schema(
         StationResponse,
-        {
+        # device_id is returned (it joins a capability to its device) but
+        # upstream may omit it.
+        {"StationCapability": {"device_id"}},
+        omitted_fields={
             "$root": {"created_epoch", "last_modified_epoch"},
             "StationMeta": {"share_with_wf", "share_with_wu"},
             "StationItem": {"station_item_id", "location_id", "location_item_id"},
-            "StationCapability": {"device_id", "agl", "show_precip_final"},
+            "StationCapability": {"agl", "show_precip_final"},
         },
     )
 )
@@ -736,7 +780,10 @@ _FORECAST_SCHEMA = _with_retrieved_at(
         ForecastResponse,
         {
             "$root": {"latitude", "longitude", "timezone_offset_minutes"},
-            "CurrentConditions": {"icon", "lightning_strike_last_at"},
+            "CurrentConditions": {"lightning_strike_last_at"},
+        },
+        omitted_fields={
+            "CurrentConditions": {"icon"},
             "DailyForecast": {"icon", "precip_icon"},
             "HourlyForecast": {"icon"},
         },
@@ -760,9 +807,10 @@ def _observation_schema() -> dict:
     schema = _relaxed_schema(
         ObservationResponse,
         {
-            "$root": {"outdoor_keys", "latitude", "longitude", "elevation", "is_public"},
+            "$root": {"latitude", "longitude", "elevation", "is_public"},
             "WeatherObservation": {"lightning_strike_last_at", "wind_direction_cardinal"},
         },
+        omitted_fields={"$root": {"outdoor_keys"}},
     )
     obs = schema["$defs"]["WeatherObservation"]
     for name, prop in obs["properties"].items():
@@ -878,7 +926,13 @@ _CAPABILITY_CONTRACT: dict = {
         "`message`; treat an unrecognized `code` as a generic failure (codes "
         "are added additively). `repair`, when present, is one callable next "
         "step {next_step, tool, arguments}: call `tool` with `arguments` "
-        "exactly. `field` always names a published input parameter; an unknown "
+        "exactly, after checking details.repair_changes, which lists every value "
+        "the repair clamped ({argument, repair_value, requested}). When an "
+        "argument's value cannot be corrected without changing its meaning "
+        "(e.g. a non-boolean refresh), there is no `repair`; details.allowed "
+        "gives that argument's published {type, minimum, maximum}. A call to an "
+        "unregistered tool name returns code unknown_tool. `field` always names "
+        "a published input parameter; an unknown "
         "argument is reported as details.unknown_argument (the first one), and "
         "several as details.unknown_arguments (all, in order); a name not shaped "
         'like a parameter (lowercase snake_case) is reported as "[redacted]". '
@@ -938,8 +992,8 @@ _CAPABILITY_CONTRACT: dict = {
         "{fingerprint, fingerprint_contract_version}."
         " Results also carry `retrieved_at` (RFC3339 UTC) in structuredContent; "
         "use it for data age, since some clients do not show _meta to the model. "
-        "Pass refresh=true to tempest_get_observation or tempest_get_forecast to "
-        "bypass the cache; station data has no refresh argument."
+        "Pass refresh=true to any data tool to bypass the cache (memory and, for "
+        "station tools, disk)."
         " On 2026-07-28 and later, tools/list, resources/list, "
         "resources/templates/list and resources/read results carry the cache "
         f"hint ttlMs={_LIST_CACHE_TTL_SECONDS * 1000}, cacheScope=public: none "
@@ -1217,7 +1271,7 @@ _STATION_EXCLUDE: dict = {
         "__all__": {"station_item_id", "location_id", "location_item_id"},
     },
     "capabilities": {
-        "__all__": {"device_id", "agl", "show_precip_final"},
+        "__all__": {"agl", "show_precip_final"},
     },
 }
 
@@ -1292,7 +1346,7 @@ async def _get_stations_data(
     """Shared logic for getting stations data."""
     token = _get_api_token()
 
-    if use_cache and "stations" in cache:
+    if use_cache and _fresh_station_hit("stations"):
         logger.debug("Using cached station data")
         return Fetched(cache["stations"], "memory", _fetch_times.get("stations"))
 
@@ -1302,8 +1356,7 @@ async def _get_stations_data(
         if hit is not None:
             model, ts = hit
             logger.debug("Using disk-cached station data")
-            cache["stations"] = model
-            _fetch_times["stations"] = ts
+            _promote_disk_hit(dc, "stations", model, ts)
             return Fetched(model, "disk", ts)
 
     await _notify_progress(ctx, progress=0, total=1)
@@ -1328,7 +1381,7 @@ async def _get_station_details_data(
 
     cache_id = f"station_id_{station_id}"
 
-    if use_cache and cache_id in cache:
+    if use_cache and _fresh_station_hit(cache_id):
         logger.debug("Using cached station data for station %s", station_id)
         return Fetched(cache[cache_id], "memory", _fetch_times.get(cache_id))
 
@@ -1338,8 +1391,7 @@ async def _get_station_details_data(
         if hit is not None:
             model, ts = hit
             logger.debug("Using disk-cached station data for station %s", station_id)
-            cache[cache_id] = model
-            _fetch_times[cache_id] = ts
+            _promote_disk_hit(dc, cache_id, model, ts)
             return Fetched(model, "disk", ts)
 
     await _notify_progress(ctx, progress=0, total=1)
@@ -1417,6 +1469,10 @@ async def _get_observation_data(
     output_schema=_STATIONS_SCHEMA,
 )
 async def get_stations(
+    refresh: Annotated[
+        bool,
+        Field(default=False, description=_STATION_REFRESH_DESCRIPTION),
+    ] = False,
     ctx: Context | None = None,
 ) -> ToolResult:
     """List the user's weather stations.
@@ -1448,7 +1504,7 @@ async def get_stations(
     """
 
     async def _work() -> ToolResult:
-        fetched = await _get_stations_data(ctx)
+        fetched = await _get_stations_data(ctx, use_cache=not refresh)
         result = _stamp_retrieved_at(fetched.data.model_dump(exclude=_STATIONS_EXCLUDE), fetched)
         return _validated("stations", result, _meta_for(fetched))
 
@@ -1466,7 +1522,13 @@ async def get_stations(
     output_schema=_STATION_SCHEMA,
 )
 async def get_station_details(
-    station_id: Annotated[int, Field(description="The station ID to get information for", gt=0)],
+    station_id: Annotated[
+        int, Field(description="The station ID to get information for", gt=0, strict=True)
+    ],
+    refresh: Annotated[
+        bool,
+        Field(default=False, description=_STATION_REFRESH_DESCRIPTION),
+    ] = False,
     ctx: Context | None = None,
 ) -> ToolResult:
     """Get configuration, devices, hardware, and location for one specific station.
@@ -1487,7 +1549,7 @@ async def get_station_details(
     need capabilities.
 
     Errors:
-    - station_not_found — invalid station_id; call tempest_get_stations
+    - station_not_found — follow `repair` (stations, refresh=true)
     - auth_missing/auth_invalid/auth_forbidden — token not set, rejected,
       or lacking access; see the error's hint
     - rate_limited, upstream_unavailable (temporary; retry, honoring
@@ -1500,7 +1562,7 @@ async def get_station_details(
     """
 
     async def _work() -> ToolResult:
-        fetched = await _get_station_details_data(station_id, ctx)
+        fetched = await _get_station_details_data(station_id, ctx, use_cache=not refresh)
         result = _stamp_retrieved_at(fetched.data.model_dump(exclude=_STATION_EXCLUDE), fetched)
         return _validated("station", result, _meta_for(fetched))
 
@@ -1519,17 +1581,18 @@ async def get_station_details(
 )
 async def get_forecast(
     station_id: Annotated[
-        int, Field(description="The ID of the station to get forecast for", gt=0)
+        int, Field(description="The ID of the station to get forecast for", gt=0, strict=True)
     ],
     hours: Annotated[
         int | None,
         Field(
             default=None,
             description=(
-                "Number of hourly forecasts to return. Omit for the default depth "
-                "of 6. Independent of `detailed`, which changes field density only."
+                "Number of hourly forecasts to return; 0 omits the hourly series. "
+                "Omit for the default depth of 6. Independent of `detailed`, which "
+                "changes field density only."
             ),
-            ge=1,
+            ge=0,
             le=48,
         ),
     ] = None,
@@ -1538,10 +1601,11 @@ async def get_forecast(
         Field(
             default=None,
             description=(
-                "Number of daily forecasts to return. Omit for the default depth "
-                "of 2. Independent of `detailed`, which changes field density only."
+                "Number of daily forecasts to return; 0 omits the daily series. "
+                "Omit for the default depth of 2. Independent of `detailed`, which "
+                "changes field density only."
             ),
-            ge=1,
+            ge=0,
             le=10,
         ),
     ] = None,
@@ -1582,10 +1646,11 @@ async def get_forecast(
 
     Workflow: requires station_id from tempest_get_stations. Entry counts come
     from hours/days alone (default 6 hourly / 2 daily when omitted); detailed
-    changes field density, not how many entries come back. `truncated` is true
-    only when upstream supplied fewer entries than you explicitly requested;
-    `truncation_hint` then states the shortfall. A plain call (no hours/days)
-    is never reported as truncated.
+    changes field density, not how many entries come back. Pass hours=0 or
+    days=0 to skip a series you don't need (e.g. days=10, hours=0 for a
+    10-day outlook). `truncated` is true when upstream supplied fewer entries
+    than the requested count, or than the default depth for an omitted axis;
+    `truncation_hint` then states the shortfall.
 
     Output: current snapshot + hourly + daily forecasts, with RFC3339 `*_at`
     twins of the epoch times (sunrise_at, sunset_at, starts_at, ...). Read
@@ -1594,7 +1659,7 @@ async def get_forecast(
     preferred units, read `station_units` from tempest_get_observation.
 
     Errors:
-    - station_not_found — invalid station_id; call tempest_get_stations
+    - station_not_found — follow `repair` (stations, refresh=true)
     - auth_missing/auth_invalid/auth_forbidden — token not set, rejected,
       or lacking access; see the error's hint
     - rate_limited, upstream_unavailable (temporary; retry, honoring
@@ -1625,8 +1690,10 @@ async def get_forecast(
         # `hours` maximum the input schema publishes. Row count is now the
         # sole province of hours/days, whose schema bounds (<=48, <=10) cap
         # the response for every caller.
-        result["forecast"]["hourly"] = all_hourly[: 6 if hours is None else hours]
-        result["forecast"]["daily"] = all_daily[: 2 if days is None else days]
+        target_hours = _DEFAULT_FORECAST_HOURS if hours is None else hours
+        target_days = _DEFAULT_FORECAST_DAYS if days is None else days
+        result["forecast"]["hourly"] = all_hourly[:target_hours]
+        result["forecast"]["daily"] = all_daily[:target_days]
         if not detailed:
             for key in ("latitude", "longitude", "timezone_offset_minutes"):
                 result.pop(key, None)
@@ -1634,13 +1701,11 @@ async def get_forecast(
         returned_hours = len(result["forecast"]["hourly"])
         returned_days = len(result["forecast"]["daily"])
 
-        # `truncated` is measured against what the agent EXPLICITLY requested.
-        # An omitted axis (None) can never be truncated — the agent didn't ask
-        # for a specific count. The only remaining cause is an upstream
-        # shortfall: WeatherFlow supplied fewer entries than requested.
-        truncated = (hours is not None and returned_hours < hours) or (
-            days is not None and returned_days < days
-        )
+        # `truncated` is measured against the EFFECTIVE target — the explicit
+        # count, or the default depth when the axis was omitted — so a short
+        # default response is never mistaken for complete coverage. The only
+        # cause is an upstream shortfall: WeatherFlow supplied fewer entries.
+        truncated = returned_hours < target_hours or returned_days < target_days
 
         # returned_* are always factual; requested_* echo only what the agent
         # explicitly passed (omitted when None), so they never report a default
@@ -1661,15 +1726,17 @@ async def get_forecast(
         # upstream, so there is no parameter change that recovers it.
         if truncated:
             shortfalls = []
-            if hours is not None and returned_hours < hours:
+            if returned_hours < target_hours:
+                asked = "default" if hours is None else "requested"
                 shortfalls.append(
                     f"upstream returned only {returned_hours} hourly entries "
-                    f"for requested_hours={hours}"
+                    f"for {asked}_hours={target_hours}"
                 )
-            if days is not None and returned_days < days:
+            if returned_days < target_days:
+                asked = "default" if days is None else "requested"
                 shortfalls.append(
                     f"upstream returned only {returned_days} daily entries "
-                    f"for requested_days={days}"
+                    f"for {asked}_days={target_days}"
                 )
             result["truncation_hint"] = "; ".join(shortfalls)
         else:
@@ -1693,7 +1760,7 @@ async def get_forecast(
 )
 async def get_observation(
     station_id: Annotated[
-        int, Field(description="The ID of the station to get observations for", gt=0)
+        int, Field(description="The ID of the station to get observations for", gt=0, strict=True)
     ],
     detailed: Annotated[
         bool,
@@ -1738,7 +1805,13 @@ async def get_observation(
 
     Workflow: requires station_id from tempest_get_stations.
 
+    Pressure: the summary carries `sea_level_pressure` and `pressure_trend`;
+    `station_pressure` and `barometric_pressure` need detailed=True.
+
     Output: current observations, including `wind_direction_cardinal`.
+    `observation_available` is false (and `obs` empty) when the station has
+    no current reading — say so rather than reporting conditions. Judge the
+    reading's age by `observed_at`, not `retrieved_at` (the fetch time).
     A reading the station did not report is omitted from its observation
     entry rather than sent as 0, so a present 0 is a measured zero. (In
     detailed mode only the lightning_strike_last_epoch/_at timestamps are
@@ -1748,7 +1821,7 @@ async def get_observation(
     values; convert to it when presenting to the user.
 
     Errors:
-    - station_not_found — invalid station_id; call tempest_get_stations
+    - station_not_found — follow `repair` (stations, refresh=true)
     - auth_missing/auth_invalid/auth_forbidden — token not set, rejected,
       or lacking access; see the error's hint
     - rate_limited, upstream_unavailable (temporary; retry, honoring
@@ -1779,6 +1852,8 @@ async def get_observation(
                     obs.pop(field_name, None)
             for key in ("latitude", "longitude", "elevation", "is_public"):
                 result.pop(key, None)
+
+        result["observation_available"] = bool(result["obs"])
 
         result = _stamp_retrieved_at(result, fetched)
         return _validated("observation", result, _meta_for(fetched))

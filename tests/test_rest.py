@@ -194,7 +194,7 @@ class TestTranslateResponseError:
         for op in _STATION_SCOPED:
             wfe = _translate_response_error(e, operation=op)
             assert wfe.code is ErrorCode.AUTH_FORBIDDEN
-            assert wfe.repair == list_stations_repair()
+            assert wfe.repair == list_stations_repair(refresh=True)
             assert "station" in wfe.message.lower()
 
     def test_403_stations_op_no_next(self):
@@ -211,7 +211,7 @@ class TestTranslateResponseError:
             assert wfe.code is ErrorCode.STATION_NOT_FOUND
             assert wfe.field_name == "station_id"
             assert wfe.value == 12345
-            assert wfe.repair == list_stations_repair()
+            assert wfe.repair == list_stations_repair(refresh=True)
 
     def test_404_stations_op_is_invalid_response(self):
         # 404 on the /stations endpoint isn't "no such station" — it's an
@@ -313,7 +313,7 @@ class TestErrorMapping:
             with pytest.raises(WeatherFlowError) as excinfo:
                 await api_get_forecast(12345, "fake-token")
         assert excinfo.value.code is ErrorCode.AUTH_FORBIDDEN
-        assert excinfo.value.repair == list_stations_repair()
+        assert excinfo.value.repair == list_stations_repair(refresh=True)
 
     async def test_429_retry_after_header(self):
         with _patch_get_text(_make_response_error(429, headers={"Retry-After": "10"})):
