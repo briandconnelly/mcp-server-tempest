@@ -1,11 +1,11 @@
 """Tests for REST API wrapper functions."""
 
-import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
 
+import mcp_server_tempest.rest as rest
 from mcp_server_tempest.errors import ErrorCode, WeatherFlowError, list_stations_repair
 from mcp_server_tempest.rest import (
     _STATION_SCOPED,
@@ -17,69 +17,119 @@ from mcp_server_tempest.rest import (
     api_get_stations,
 )
 
+from .upstream import FakeUpstream, raw_forecast
 
-def _mock_api_context(return_value):
-    """Create a mock WeatherFlowRestAPI async context manager."""
-    mock_result = MagicMock()
-    mock_result.to_dict.return_value = return_value
-
-    mock_api = AsyncMock()
-    mock_api.__aenter__ = AsyncMock(return_value=mock_api)
-    mock_api.__aexit__ = AsyncMock(return_value=False)
-    return mock_api, mock_result
+STATIONS_BODY = {
+    "stations": [],
+    "status": {"status_code": 0, "status_message": "SUCCESS"},
+}
 
 
-class TestApiGetStations:
-    async def test_returns_dict(self):
-        mock_api, mock_result = _mock_api_context({"stations": []})
-        mock_api.async_get_stations = AsyncMock(return_value=mock_result)
-
-        with patch("mcp_server_tempest.rest.WeatherFlowRestAPI", return_value=mock_api):
-            result = await api_get_stations("fake-token")
-            assert result == {"stations": []}
-            mock_api.async_get_stations.assert_called_once()
+@pytest.fixture()
+async def upstream(monkeypatch):
+    server = FakeUpstream()
+    await server.start()
+    monkeypatch.setattr(rest, "_BASE_URL", server.base_url)
+    yield server
+    await server.stop()
 
 
-class TestApiGetStationId:
-    async def test_returns_dict(self):
-        mock_api, mock_result = _mock_api_context({"station_id": 123})
-        mock_api.async_get_station = AsyncMock(return_value=[mock_result])
+class TestRealHttpRequests:
+    """Exercise the actual transport + decoders against a loopback server."""
 
-        with patch("mcp_server_tempest.rest.WeatherFlowRestAPI", return_value=mock_api):
-            result = await api_get_station_id(123, "fake-token")
-            assert result == {"station_id": 123}
-            mock_api.async_get_station.assert_called_once_with(station_id=123)
+    async def test_stations_path_and_token_query(self, upstream):
+        upstream.set_json("stations", STATIONS_BODY)
+        result = await api_get_stations("fake-token")
+        assert result["stations"] == []
+        assert upstream.requests == [("stations", {"token": "fake-token"})]
 
-    async def test_raises_on_empty_response(self):
-        mock_api, _ = _mock_api_context({})
-        mock_api.async_get_station = AsyncMock(return_value=[])
+    async def test_station_empty_list_is_station_not_found(self, upstream):
+        upstream.set_json("stations/99999", STATIONS_BODY)
+        with pytest.raises(WeatherFlowError) as excinfo:
+            await api_get_station_id(99999, "fake-token")
+        wfe = excinfo.value
+        assert wfe.code is ErrorCode.STATION_NOT_FOUND
+        assert wfe.value == 99999
+        assert "upstream_status" not in wfe.details
+        assert wfe.details.get("operation") == "station"
 
-        with patch("mcp_server_tempest.rest.WeatherFlowRestAPI", return_value=mock_api):
+    async def test_forecast_decodes_real_payload(self, upstream):
+        upstream.set_json("better_forecast", raw_forecast())
+        result = await api_get_forecast(123, "fake-token")
+        assert upstream.requests == [
+            ("better_forecast", {"token": "fake-token", "station_id": "123"})
+        ]
+        assert result["location_name"] == "Seattle"
+        assert len(result["forecast"]["daily"]) == 10
+        assert result["current_conditions"]["air_temperature"] == 72.0
+
+    async def test_forecast_malformed_is_invalid_response(self, upstream):
+        upstream.set_text("better_forecast", "{}")
+        with pytest.raises(WeatherFlowError) as excinfo:
+            await api_get_forecast(123, "fake-token")
+        assert excinfo.value.code is ErrorCode.UPSTREAM_INVALID_RESPONSE
+
+    async def test_forecast_unknown_enum_is_invalid_response(self, upstream):
+        payload = raw_forecast()
+        payload["current_conditions"]["pressure_trend"] = "sideways"
+        upstream.set_json("better_forecast", payload)
+        with pytest.raises(WeatherFlowError) as excinfo:
+            await api_get_forecast(123, "fake-token")
+        assert excinfo.value.code is ErrorCode.UPSTREAM_INVALID_RESPONSE
+
+    @pytest.mark.parametrize("stations", [None, {}, "x"])
+    async def test_non_array_stations_is_invalid_not_missing(self, upstream, stations):
+        body = {**STATIONS_BODY, "stations": stations}
+        upstream.set_json("stations", body)
+        upstream.set_json("stations/7", body)
+        for call in (lambda: api_get_stations("t"), lambda: api_get_station_id(7, "t")):
             with pytest.raises(WeatherFlowError) as excinfo:
-                await api_get_station_id(99999, "fake-token")
-            assert excinfo.value.code is ErrorCode.STATION_NOT_FOUND
+                await call()
+            assert excinfo.value.code is ErrorCode.UPSTREAM_INVALID_RESPONSE
 
+    async def test_bad_status_code_is_invalid_response(self, upstream):
+        upstream.set_json(
+            "stations", {"stations": [], "status": {"status_code": "x", "status_message": ""}}
+        )
+        with pytest.raises(WeatherFlowError) as excinfo:
+            await api_get_stations("t")
+        assert excinfo.value.code is ErrorCode.UPSTREAM_INVALID_RESPONSE
 
-class TestApiGetForecast:
-    async def test_returns_dict(self):
-        mock_api, mock_result = _mock_api_context({"forecast": {}})
-        mock_api.async_get_forecast = AsyncMock(return_value=mock_result)
+    async def test_observation_returns_raw_payload_without_decoder_defaults(self, upstream):
+        # #147: the weatherflow4py decoder would fill these with 0.
+        upstream.set_json("observations/station/12345", {"obs": [{"timestamp": 1}]})
+        result = await api_get_observation(12345, "fake-token")
+        assert result == {"obs": [{"timestamp": 1}]}
+        assert upstream.requests[0][0] == "observations/station/12345"
 
-        with patch("mcp_server_tempest.rest.WeatherFlowRestAPI", return_value=mock_api):
-            result = await api_get_forecast(123, "fake-token")
-            assert result == {"forecast": {}}
-            mock_api.async_get_forecast.assert_called_once_with(station_id=123)
+    @pytest.mark.parametrize("body", ["{not json", "[1, 2]", "null"])
+    async def test_observation_malformed_is_invalid_response(self, upstream, body):
+        upstream.set_text("observations/station/12345", body)
+        with pytest.raises(WeatherFlowError) as excinfo:
+            await api_get_observation(12345, "fake-token")
+        assert excinfo.value.code is ErrorCode.UPSTREAM_INVALID_RESPONSE
 
+    @pytest.mark.parametrize("body", ["{not json", "{}", "[]", '{"stations": 5}'])
+    async def test_stations_malformed_is_invalid_response(self, upstream, body, capsys):
+        upstream.set_text("stations", body)
+        with pytest.raises(WeatherFlowError) as excinfo:
+            await api_get_stations("fake-token")
+        assert excinfo.value.code is ErrorCode.UPSTREAM_INVALID_RESPONSE
+        # #149: decoder diagnostics must never reach stdout (the MCP stdio
+        # transport), and the raw body must not be echoed anywhere we write.
+        assert capsys.readouterr().out == ""
 
-class TestApiGetObservation:
-    async def test_returns_dict(self):
-        mock_api, mock_result = _mock_api_context({"obs": []})
-        mock_api.async_get_observation = AsyncMock(return_value=mock_result)
+    async def test_429_carries_retry_after(self, upstream):
+        upstream.set_text("observations/station/12345", "{}", status=429)
+        with pytest.raises(WeatherFlowError) as excinfo:
+            await api_get_observation(12345, "fake-token")
+        assert excinfo.value.code is ErrorCode.RATE_LIMITED
 
-        with patch("mcp_server_tempest.rest.WeatherFlowRestAPI", return_value=mock_api):
-            result = await api_get_observation(123, "fake-token")
-            assert result == {"obs": []}
-            mock_api.async_get_observation.assert_called_once_with(station_id=123)
+    async def test_404_station_scoped_includes_station_id(self, upstream):
+        with pytest.raises(WeatherFlowError) as excinfo:
+            await api_get_station_id(424242, "fake-token")
+        assert excinfo.value.code is ErrorCode.STATION_NOT_FOUND
+        assert excinfo.value.value == 424242
 
 
 class TestRetryAfterMs:
@@ -211,197 +261,83 @@ class TestStationScopedSet:
         assert _STATION_SCOPED == frozenset({"station", "forecast", "observation"})
 
 
-class TestApiGetStationsErrorMapping:
-    async def test_401_maps_to_auth_invalid(self):
-        async def boom(self):
-            raise _make_response_error(401)
+def _patch_get_text(effect):
+    """Patch the transport boundary; `effect` is an exception or body text."""
+    if isinstance(effect, BaseException):
+        return patch("mcp_server_tempest.rest._get_text", AsyncMock(side_effect=effect))
+    return patch("mcp_server_tempest.rest._get_text", AsyncMock(return_value=effect))
 
-        with patch(
-            "weatherflow4py.api.WeatherFlowRestAPI.async_get_stations",
-            new=boom,
-        ):
+
+class TestErrorMapping:
+    async def test_401_maps_to_auth_invalid(self):
+        with _patch_get_text(_make_response_error(401)):
             with pytest.raises(WeatherFlowError) as excinfo:
                 await api_get_stations("fake-token")
-            assert excinfo.value.code is ErrorCode.AUTH_INVALID
-            # Chained traceback: the upstream cause is preserved via `from e`.
-            # If a future refactor drops `from e`, debugging server logs loses
-            # the upstream context — this assertion locks that down.
-            assert isinstance(excinfo.value.__cause__, aiohttp.ClientResponseError)
-            assert excinfo.value.__cause__.status == 401
+        assert excinfo.value.code is ErrorCode.AUTH_INVALID
+        # The upstream cause is preserved via `from e` for server-log debugging.
+        assert isinstance(excinfo.value.__cause__, aiohttp.ClientResponseError)
+        assert excinfo.value.__cause__.status == 401
 
     async def test_clienterror_maps_to_upstream_unavailable(self):
-        async def boom(self):
-            raise aiohttp.ClientConnectionError("dns down")
-
-        with patch(
-            "weatherflow4py.api.WeatherFlowRestAPI.async_get_stations",
-            new=boom,
-        ):
+        with _patch_get_text(aiohttp.ClientConnectionError("dns down")):
             with pytest.raises(WeatherFlowError) as excinfo:
                 await api_get_stations("fake-token")
-            assert excinfo.value.code is ErrorCode.UPSTREAM_UNAVAILABLE
-
-    async def test_marshmallow_validation_error_is_invalid_response(self):
-        from marshmallow import ValidationError
-
-        async def boom(self):
-            raise ValidationError("bad field")
-
-        with patch(
-            "weatherflow4py.api.WeatherFlowRestAPI.async_get_stations",
-            new=boom,
-        ):
-            with pytest.raises(WeatherFlowError) as excinfo:
-                await api_get_stations("fake-token")
-            assert excinfo.value.code is ErrorCode.UPSTREAM_INVALID_RESPONSE
-            assert excinfo.value.details["exception_type"] == "ValidationError"
-
-    async def test_json_decode_error_is_invalid_response(self):
-        async def boom(self):
-            raise json.JSONDecodeError("Expecting value", "", 0)
-
-        with patch(
-            "weatherflow4py.api.WeatherFlowRestAPI.async_get_stations",
-            new=boom,
-        ):
-            with pytest.raises(WeatherFlowError) as excinfo:
-                await api_get_stations("fake-token")
-            assert excinfo.value.code is ErrorCode.UPSTREAM_INVALID_RESPONSE
-            assert excinfo.value.details["exception_type"] == "JSONDecodeError"
-
-    async def test_unrelated_exception_propagates_to_dispatch(self):
-        # Not a parse failure — this is a server-side defect (e.g. KeyError
-        # in our own code, or AttributeError from a refactor). The wrapper
-        # MUST NOT silently re-label it as upstream_invalid_response; let
-        # it propagate so _dispatch's internal_error boundary catches it.
-        async def boom(self):
-            raise KeyError("internal lookup failed")
-
-        with patch(
-            "weatherflow4py.api.WeatherFlowRestAPI.async_get_stations",
-            new=boom,
-        ):
-            # Plain KeyError, NOT WeatherFlowError. Reaches _dispatch as bare.
-            with pytest.raises(KeyError):
-                await api_get_stations("fake-token")
-
-    async def test_weatherflow_error_passes_through(self):
-        async def boom(self):
-            raise WeatherFlowError(code=ErrorCode.AUTH_MISSING, message="ours")
-
-        with patch(
-            "weatherflow4py.api.WeatherFlowRestAPI.async_get_stations",
-            new=boom,
-        ):
-            with pytest.raises(WeatherFlowError) as excinfo:
-                await api_get_stations("fake-token")
-            assert excinfo.value.code is ErrorCode.AUTH_MISSING
-
-
-class TestApiGetStationIdErrorMapping:
-    async def test_404_includes_station_id_value(self):
-        async def boom(self, station_id):
-            raise _make_response_error(404)
-
-        with patch(
-            "weatherflow4py.api.WeatherFlowRestAPI.async_get_station",
-            new=boom,
-        ):
-            with pytest.raises(WeatherFlowError) as excinfo:
-                await api_get_station_id(99999, "fake-token")
-            wfe = excinfo.value
-            assert wfe.code is ErrorCode.STATION_NOT_FOUND
-            assert wfe.field_name == "station_id"
-            assert wfe.value == 99999
-
-    async def test_empty_list_is_station_not_found(self):
-        async def empty(self, station_id):
-            return []
-
-        with patch(
-            "weatherflow4py.api.WeatherFlowRestAPI.async_get_station",
-            new=empty,
-        ):
-            with pytest.raises(WeatherFlowError) as excinfo:
-                await api_get_station_id(99999, "fake-token")
-            wfe = excinfo.value
-            assert wfe.code is ErrorCode.STATION_NOT_FOUND
-            assert wfe.field_name == "station_id"
-            assert wfe.value == 99999
-            assert "upstream_status" not in wfe.details
-            assert wfe.details.get("operation") == "station"
-
-
-class TestApiGetForecastErrorMapping:
-    async def test_403_recommends_get_stations(self):
-        async def boom(self, station_id):
-            raise _make_response_error(403)
-
-        with patch(
-            "weatherflow4py.api.WeatherFlowRestAPI.async_get_forecast",
-            new=boom,
-        ):
-            with pytest.raises(WeatherFlowError) as excinfo:
-                await api_get_forecast(12345, "fake-token")
-            assert excinfo.value.code is ErrorCode.AUTH_FORBIDDEN
-            assert excinfo.value.repair == list_stations_repair()
-
-
-class TestSessionLifecycle:
-    """F1: we own the aiohttp session — it is timeout-bound and always closed.
-
-    weatherflow4py's __aexit__ is a no-op that never closes its own session,
-    so `async with WeatherFlowRestAPI(token)` leaked a session per call. These
-    lock in that rest.py constructs the session, passes it through, and closes
-    it deterministically.
-    """
-
-    async def test_session_is_closed_and_passed_to_api(self):
-        mock_api, mock_result = _mock_api_context({"stations": []})
-        mock_api.async_get_stations = AsyncMock(return_value=mock_result)
-
-        mock_session = AsyncMock()
-        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_session.__aexit__ = AsyncMock(return_value=False)
-
-        with (
-            patch("mcp_server_tempest.rest.aiohttp.ClientSession", return_value=mock_session),
-            patch("mcp_server_tempest.rest.WeatherFlowRestAPI", return_value=mock_api) as mock_ctor,
-        ):
-            await api_get_stations("fake-token")
-
-        # The session we created is handed to the library...
-        _, kwargs = mock_ctor.call_args
-        assert kwargs.get("session") is mock_session
-        # ...and closed via `async with` (no leak).
-        mock_session.__aexit__.assert_awaited_once()
+        assert excinfo.value.code is ErrorCode.UPSTREAM_UNAVAILABLE
 
     async def test_timeout_maps_to_upstream_unavailable(self):
         # The total-timeout path raises asyncio.TimeoutError (== builtins
         # TimeoutError on 3.11+), which is NOT an aiohttp.ClientError.
-        async def boom(self):
-            raise TimeoutError("too slow")
-
-        with patch(
-            "weatherflow4py.api.WeatherFlowRestAPI.async_get_stations",
-            new=boom,
-        ):
+        with _patch_get_text(TimeoutError("too slow")):
             with pytest.raises(WeatherFlowError) as excinfo:
                 await api_get_stations("fake-token")
-            assert excinfo.value.code is ErrorCode.UPSTREAM_UNAVAILABLE
-            assert excinfo.value.temporary is True
+        assert excinfo.value.code is ErrorCode.UPSTREAM_UNAVAILABLE
+        assert excinfo.value.temporary is True
 
+    async def test_json_decode_error_is_invalid_response(self):
+        with _patch_get_text("{not json"):
+            with pytest.raises(WeatherFlowError) as excinfo:
+                await api_get_stations("fake-token")
+        assert excinfo.value.code is ErrorCode.UPSTREAM_INVALID_RESPONSE
+        assert excinfo.value.details["exception_type"] == "JSONDecodeError"
 
-class TestApiGetObservationErrorMapping:
-    async def test_429_carries_retry_after(self):
-        async def boom(self, station_id):
-            raise _make_response_error(429, headers={"Retry-After": "10"})
+    async def test_transport_defect_propagates_to_dispatch(self):
+        # Not a parse failure — a defect outside the decode step must NOT be
+        # re-labelled upstream_invalid_response; _dispatch's internal_error
+        # boundary handles it.
+        with _patch_get_text(KeyError("internal lookup failed")):
+            with pytest.raises(KeyError):
+                await api_get_stations("fake-token")
 
-        with patch(
-            "weatherflow4py.api.WeatherFlowRestAPI.async_get_observation",
-            new=boom,
-        ):
+    async def test_403_station_scoped_recommends_get_stations(self):
+        with _patch_get_text(_make_response_error(403)):
+            with pytest.raises(WeatherFlowError) as excinfo:
+                await api_get_forecast(12345, "fake-token")
+        assert excinfo.value.code is ErrorCode.AUTH_FORBIDDEN
+        assert excinfo.value.repair == list_stations_repair()
+
+    async def test_429_retry_after_header(self):
+        with _patch_get_text(_make_response_error(429, headers={"Retry-After": "10"})):
             with pytest.raises(WeatherFlowError) as excinfo:
                 await api_get_observation(12345, "fake-token")
-            assert excinfo.value.code is ErrorCode.RATE_LIMITED
-            assert excinfo.value.retry_after_ms == 10_000
+        assert excinfo.value.code is ErrorCode.RATE_LIMITED
+        assert excinfo.value.retry_after_ms == 10_000
+
+
+class TestSessionLifecycle:
+    """We own the aiohttp session: timeout-bound and always closed."""
+
+    async def test_session_is_closed(self, upstream):
+        upstream.set_json("stations", STATIONS_BODY)
+        sessions = []
+        real = aiohttp.ClientSession
+
+        def track(*args, **kwargs):
+            s = real(*args, **kwargs)
+            sessions.append(s)
+            return s
+
+        with patch("mcp_server_tempest.rest.aiohttp.ClientSession", side_effect=track):
+            await api_get_stations("fake-token")
+        assert len(sessions) == 1
+        assert sessions[0].closed
+        assert sessions[0].timeout.total == rest._REQUEST_TIMEOUT_SECONDS

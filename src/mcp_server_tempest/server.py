@@ -19,12 +19,15 @@ Setup:
 
 Environment Variables:
     WEATHERFLOW_API_TOKEN: Your WeatherFlow API token (required)
-    WEATHERFLOW_CACHE_TTL: In-memory cache TTL in seconds (default: 300)
+    WEATHERFLOW_CACHE_TTL: In-memory cache TTL in seconds (default: 300;
+        0 disables the in-memory cache; negative values fall back to 300)
     WEATHERFLOW_CACHE_SIZE: Maximum in-memory cache entries (default: 100)
     WEATHERFLOW_DISK_CACHE_TTL: Disk cache TTL in seconds (default: 86400).
         Per-token JSON files under
         platformdirs.user_cache_dir("mcp-server-tempest").
         Used by tempest_get_stations and tempest_get_station_details.
+        Best-effort: if the directory cannot be created, the server logs one
+        warning and runs with the in-memory cache only.
 
 Example Usage:
     # Get available stations
@@ -58,7 +61,7 @@ from fastmcp.tools.base import Tool, ToolResult
 from fastmcp.utilities.json_schema import dereference_refs
 from jsonschema import Draft202012Validator
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from .cache import DiskCache
 from .errors import ErrorCode, WeatherFlowError, _new_request_id
@@ -70,6 +73,9 @@ from .models import (
     StationsResponse,
 )
 from .rest import (
+    ISSUES_URL as _ISSUES_URL,
+)
+from .rest import (
     api_get_forecast,
     api_get_observation,
     api_get_station_id,
@@ -79,6 +85,7 @@ from .rest import (
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+M = TypeVar("M", bound=BaseModel)
 
 # Capability fingerprint source. Read directly from the installed dist-info,
 # not from `__init__.__version__`, because `__init__` imports `server.mcp` and
@@ -212,9 +219,22 @@ def _int_env(name: str, default: int) -> int:
 # Values are the four response models; typed Any because each entry site
 # narrows to its concrete model and a BaseModel bound would force casts at
 # every read.
+def _cache_ttl() -> int:
+    """WEATHERFLOW_CACHE_TTL in seconds. 0 disables the in-memory cache (every
+    weather call fetches upstream); a negative value is rejected with a warning
+    and falls back to the default."""
+    ttl = _int_env("WEATHERFLOW_CACHE_TTL", 300)
+    if ttl < 0:
+        logger.warning("WEATHERFLOW_CACHE_TTL=%d is negative, using default 300", ttl)
+        return 300
+    return ttl
+
+
+_CACHE_TTL = _cache_ttl()
+
 cache: TTLCache[str, Any] = TTLCache(
     maxsize=_int_env("WEATHERFLOW_CACHE_SIZE", 100),
-    ttl=_int_env("WEATHERFLOW_CACHE_TTL", 300),
+    ttl=_CACHE_TTL,
 )
 
 # Epoch seconds of the last upstream fetch per cache key. A bounded TTLCache
@@ -222,7 +242,7 @@ cache: TTLCache[str, Any] = TTLCache(
 # expires before its data, ts_retrieved is simply omitted on that hit.
 _fetch_times: TTLCache[str, float] = TTLCache(
     maxsize=_int_env("WEATHERFLOW_CACHE_SIZE", 100),
-    ttl=_int_env("WEATHERFLOW_CACHE_TTL", 300),
+    ttl=_CACHE_TTL,
 )
 
 
@@ -261,15 +281,32 @@ def _meta_for(fetched: Fetched) -> dict:
 
 disk_cache: DiskCache | None = None
 
+# Set once DiskCache construction has failed, so the server runs memory-only for
+# the rest of the process and warns exactly once instead of on every call.
+_disk_cache_unavailable = False
+
 
 def _get_disk_cache() -> DiskCache | None:
-    """Get or lazily initialize the disk cache, scoped to the current API token."""
-    global disk_cache  # noqa: PLW0603
-    if disk_cache is not None:
+    """Get or lazily initialize the disk cache, scoped to the current API token.
+
+    The disk cache is best-effort: if its directory cannot be created (read-only
+    or unavailable cache location) or its configuration is invalid, the server
+    degrades to the in-memory cache rather than failing startup or tool calls.
+    """
+    global disk_cache, _disk_cache_unavailable  # noqa: PLW0603
+    if disk_cache is not None or _disk_cache_unavailable:
         return disk_cache
     token = os.getenv("WEATHERFLOW_API_TOKEN")
     if token:
-        disk_cache = DiskCache(token)
+        try:
+            disk_cache = DiskCache(token)
+        except (OSError, ValueError) as e:
+            _disk_cache_unavailable = True
+            logger.warning(
+                "Station disk cache unavailable (%s: %s); continuing with the in-memory cache only",
+                type(e).__name__,
+                e,
+            )
     return disk_cache
 
 
@@ -359,11 +396,12 @@ NOTES:
 AMBIENT STATE (affects freshness and cache repair):
 - WEATHERFLOW_CACHE_TTL (default 300s) and WEATHERFLOW_CACHE_SIZE
   (default 100): in-memory cache used by every tool that fetches upstream
-  (tempest_get_capabilities is static and uses no cache).
+  (tempest_get_capabilities is static and uses no cache). TTL 0 disables it.
 - WEATHERFLOW_DISK_CACHE_TTL (default 86400s): disk cache for
   tempest_get_stations and tempest_get_station_details only. Survives
   restarts; per-token subdirectory (hash-keyed for account isolation) under
-  platformdirs.user_cache_dir("mcp-server-tempest").
+  platformdirs.user_cache_dir("mcp-server-tempest"). Best-effort: skipped
+  if that directory is unavailable.
 - refresh=true bypasses the cache for observation/forecast. Station data has
   no refresh argument: restart the server (clears in-memory) or delete the
   cache directory above (clears disk).
@@ -705,32 +743,40 @@ _FORECAST_SCHEMA = _with_retrieved_at(
     )
 )
 
-_OBSERVATION_SCHEMA = _with_retrieved_at(
-    _relaxed_schema(
+# Observation fields detailed mode still emits as explicit null.
+_OBSERVATION_DETAILED_NULLS: frozenset[str] = frozenset(
+    {"lightning_strike_last_epoch", "lightning_strike_last_at"}
+)
+
+
+def _observation_schema() -> dict:
+    """Observation schema: every measurement is optional (#147/#148).
+
+    Stations omit readings they don't report, and the handler omits an absent
+    reading rather than emitting null, so each measurement is published as
+    optional and non-nullable. Only `timestamp`/`observed_at` stay required;
+    the "no strike recorded" lightning timestamps keep their explicit null.
+    """
+    schema = _relaxed_schema(
         ObservationResponse,
         {
             "$root": {"outdoor_keys", "latitude", "longitude", "elevation", "is_public"},
-            "WeatherObservation": {
-                "barometric_pressure",
-                "station_pressure",
-                "heat_index",
-                "wind_chill",
-                "wet_bulb_temperature",
-                "wet_bulb_globe_temperature",
-                "delta_t",
-                "air_density",
-                "brightness",
-                "precip_accum_local_day_final",
-                "precip_accum_local_yesterday_final",
-                "precip_analysis_type_yesterday",
-                "precip_minutes_local_day",
-                "precip_minutes_local_yesterday",
-                "precip_minutes_local_yesterday_final",
-                "lightning_strike_last_at",
-            },
+            "WeatherObservation": {"lightning_strike_last_at", "wind_direction_cardinal"},
         },
     )
-)
+    obs = schema["$defs"]["WeatherObservation"]
+    for name, prop in obs["properties"].items():
+        if name in _OBSERVATION_DETAILED_NULLS or "anyOf" not in prop:
+            continue
+        variants = [v for v in prop["anyOf"] if v.get("type") != "null"]
+        if len(variants) == 1:
+            del prop["anyOf"]
+            prop.pop("default", None)
+            prop.update(variants[0])
+    return schema
+
+
+_OBSERVATION_SCHEMA = _with_retrieved_at(_observation_schema())
 
 
 # Output schema for tempest_get_capabilities. Deliberately permissive
@@ -879,10 +925,11 @@ _CAPABILITY_CONTRACT: dict = {
         "units of the values, and only tempest_get_observation returns it."
     ),
     "caching": (
-        "In-memory (WEATHERFLOW_CACHE_TTL, default 300s) for every tool that "
-        "fetches upstream (stations, station_details, observation, forecast); "
-        "stations and station_details additionally use a disk cache "
-        "(WEATHERFLOW_DISK_CACHE_TTL, default 86400s). Each fetching tool's "
+        "In-memory (WEATHERFLOW_CACHE_TTL, default 300s; 0 disables it) for "
+        "every tool that fetches upstream (stations, station_details, "
+        "observation, forecast); stations and station_details additionally "
+        "use a best-effort disk cache (WEATHERFLOW_DISK_CACHE_TTL, default "
+        "86400s), skipped if its directory is unavailable. Each fetching tool's "
         'result carries cache provenance under _meta["net.bconnelly.tempest/'
         'fetch"]: {cache, fingerprint, fingerprint_contract_version, '
         "ts_retrieved}; ts_retrieved is included when the fetch time is known "
@@ -1218,6 +1265,27 @@ async def _notify_progress(ctx: Context | None, *, progress: float, total: float
         logger.debug("ctx.report_progress notification dropped: %s", exc)
 
 
+def _parse_upstream(model_class: type[M], data: Any, operation: str) -> M:
+    """Validate an upstream payload into our response model.
+
+    A payload that does not match the model is an upstream contract violation,
+    reported as upstream_invalid_response, not a server defect.
+    """
+    try:
+        return model_class.model_validate(data)
+    except ValidationError as exc:
+        raise WeatherFlowError(
+            code=ErrorCode.UPSTREAM_INVALID_RESPONSE,
+            message="WeatherFlow API response did not match the expected shape.",
+            hint=f"Report at {_ISSUES_URL} if persistent.",
+            details={
+                "operation": operation,
+                "exception_type": type(exc).__name__,
+                "error_count": exc.error_count(),
+            },
+        ) from exc
+
+
 async def _get_stations_data(
     ctx: Context | None, use_cache: bool = True
 ) -> Fetched[StationsResponse]:
@@ -1240,13 +1308,16 @@ async def _get_stations_data(
 
     await _notify_progress(ctx, progress=0, total=1)
     logger.debug("Getting available stations via the Tempest API")
-    result = await api_get_stations(token)
-    cache["stations"] = StationsResponse(**result)
-    _fetch_times["stations"] = _now()
+    model = _parse_upstream(StationsResponse, await api_get_stations(token), "stations")
+    ts = _now()
+    cache["stations"] = model
+    _fetch_times["stations"] = ts
     if dc:
-        dc.set("stations", cache["stations"])
+        dc.set("stations", model)
     await _notify_progress(ctx, progress=1, total=1)
-    return Fetched(cache["stations"], "miss", _fetch_times["stations"])
+    # Return this request's own model and timestamp: the cache entries may have
+    # expired or been evicted by a concurrent request during the await above.
+    return Fetched(model, "miss", ts)
 
 
 async def _get_station_details_data(
@@ -1273,13 +1344,14 @@ async def _get_station_details_data(
 
     await _notify_progress(ctx, progress=0, total=1)
     logger.debug("Getting station ID data for station %s via the Tempest API", station_id)
-    result = await api_get_station_id(station_id, token)
-    cache[cache_id] = StationResponse(**result)
-    _fetch_times[cache_id] = _now()
+    model = _parse_upstream(StationResponse, await api_get_station_id(station_id, token), "station")
+    ts = _now()
+    cache[cache_id] = model
+    _fetch_times[cache_id] = ts
     if dc:
-        dc.set(cache_id, cache[cache_id])
+        dc.set(cache_id, model)
     await _notify_progress(ctx, progress=1, total=1)
-    return Fetched(cache[cache_id], "miss", _fetch_times[cache_id])
+    return Fetched(model, "miss", ts)
 
 
 async def _get_forecast_data(
@@ -1296,10 +1368,12 @@ async def _get_forecast_data(
     await _notify_progress(ctx, progress=0, total=1)
     logger.debug("Getting forecast for station %s via the Tempest API", station_id)
     result = await api_get_forecast(station_id, token)
-    cache[cache_id] = ForecastResponse(**result, station_id=station_id)
-    _fetch_times[cache_id] = _now()
+    model = _parse_upstream(ForecastResponse, {**result, "station_id": station_id}, "forecast")
+    ts = _now()
+    cache[cache_id] = model
+    _fetch_times[cache_id] = ts
     await _notify_progress(ctx, progress=1, total=1)
-    return Fetched(cache[cache_id], "miss", _fetch_times[cache_id])
+    return Fetched(model, "miss", ts)
 
 
 async def _get_observation_data(
@@ -1315,11 +1389,14 @@ async def _get_observation_data(
 
     await _notify_progress(ctx, progress=0, total=1)
     logger.debug("Getting observations for station %s via the Tempest API", station_id)
-    result = await api_get_observation(station_id, token)
-    cache[cache_id] = ObservationResponse(**result)
-    _fetch_times[cache_id] = _now()
+    model = _parse_upstream(
+        ObservationResponse, await api_get_observation(station_id, token), "observation"
+    )
+    ts = _now()
+    cache[cache_id] = model
+    _fetch_times[cache_id] = ts
     await _notify_progress(ctx, progress=1, total=1)
-    return Fetched(cache[cache_id], "miss", _fetch_times[cache_id])
+    return Fetched(model, "miss", ts)
 
 
 # Annotation policy, applied to every tool below. openWorldHint reflects the
@@ -1662,6 +1739,10 @@ async def get_observation(
     Workflow: requires station_id from tempest_get_stations.
 
     Output: current observations, including `wind_direction_cardinal`.
+    A reading the station did not report is omitted from its observation
+    entry rather than sent as 0, so a present 0 is a measured zero. (In
+    detailed mode only the lightning_strike_last_epoch/_at timestamps are
+    null when no strike is recorded.)
     Values are metric/SI — read `units`.
     `station_units` is the owner's display preference, not the units of the
     values; convert to it when presenting to the user.
@@ -1684,6 +1765,13 @@ async def get_observation(
 
         if detailed:
             result = fetched.data.model_dump(exclude=_OBSERVATION_EXCLUDE)
+            # Omit readings the station did not report so absence is never
+            # mistaken for a measured zero; keep the long-standing explicit
+            # nulls for the "no strike recorded" lightning timestamps.
+            result["obs"] = [
+                {k: v for k, v in obs.items() if v is not None or k in _OBSERVATION_DETAILED_NULLS}
+                for obs in result["obs"]
+            ]
         else:
             result = fetched.data.model_dump(exclude=_OBSERVATION_EXCLUDE, exclude_none=True)
             for obs in result["obs"]:
