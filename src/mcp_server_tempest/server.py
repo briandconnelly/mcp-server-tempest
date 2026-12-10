@@ -1740,7 +1740,9 @@ async def get_observation(
 
     Output: current observations, including `wind_direction_cardinal`.
     A reading the station did not report is omitted from its observation
-    entry (never sent as 0 or null), so a present 0 is a measured zero.
+    entry rather than sent as 0, so a present 0 is a measured zero. (In
+    detailed mode only the lightning_strike_last_epoch/_at timestamps are
+    null when no strike is recorded.)
     Values are metric/SI — read `units`.
     `station_units` is the owner's display preference, not the units of the
     values; convert to it when presenting to the user.

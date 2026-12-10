@@ -24,7 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with zero; observations are now validated from the raw payload, and an
   unreported reading is omitted from its entry in both summary and detailed
   modes, while a measured `0` is kept (#147). The observation output schema
-  marks every measurement except `timestamp` optional and non-nullable.
+  marks every measurement except `timestamp` optional and non-nullable; only
+  the `lightning_strike_last_epoch`/`lightning_strike_last_at` timestamps stay
+  nullable (null in detailed mode when no strike is recorded). Fractional
+  values for integer readings are still truncated, as before.
 - A missing sensor reading (e.g. `brightness`, or wind during a low-battery
   shutdown) no longer fails `tempest_get_observation` with `internal_error`;
   the remaining measurements are returned, and `wind_direction_cardinal` is
@@ -32,8 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Malformed upstream responses no longer write decoder diagnostics to stdout,
   which corrupted the MCP stdio stream. The server now performs the HTTP
   request itself instead of using weatherflow4py's client, which printed them.
-  Upstream payloads that fail model validation report
-  `upstream_invalid_response` instead of `internal_error` (#149).
+  Upstream payloads that fail decoding or model validation (including bad
+  scalar or enum values, and a non-array `stations` field, which was previously
+  reported as `station_not_found`) report `upstream_invalid_response` instead
+  of `internal_error` (#149).
 - A successful fetch is returned even if its cache entry is evicted or expires
   before the response is built. Previously a concurrent request or a zero
   `WEATHERFLOW_CACHE_TTL` turned it into `KeyError`/`internal_error`.

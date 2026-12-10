@@ -1,7 +1,8 @@
+import math
 from datetime import UTC, datetime
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
 
 _CARDINAL_POINTS = (
     "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
@@ -398,6 +399,29 @@ class WeatherObservation(BaseModel):
         None, description="Delta T (difference between air temp and wet bulb temp)"
     )
     air_density: float | None = None
+
+    @field_validator(
+        "relative_humidity",
+        "precip_analysis_type_yesterday",
+        "precip_minutes_local_day",
+        "precip_minutes_local_yesterday",
+        "precip_minutes_local_yesterday_final",
+        "wind_direction",
+        "lightning_strike_last_epoch",
+        "lightning_strike_last_distance",
+        "lightning_strike_count",
+        "lightning_strike_count_last_1hr",
+        "lightning_strike_count_last_3hr",
+        mode="before",
+    )
+    @classmethod
+    def _truncate_fractional(cls, value: object) -> object:
+        """Accept fractional upstream values for integer readings, truncating
+        them as the weatherflow4py decoder did (e.g. humidity 58.5 -> 58), so a
+        single fractional reading can't reject the whole observation."""
+        if isinstance(value, float) and math.isfinite(value):
+            return int(value)
+        return value
 
     @computed_field(description="RFC3339 UTC form of `timestamp`.")
     @property

@@ -17,7 +17,7 @@ from mcp_server_tempest.rest import (
     api_get_stations,
 )
 
-from .upstream import FakeUpstream
+from .upstream import FakeUpstream, raw_forecast
 
 STATIONS_BODY = {
     "stations": [],
@@ -53,13 +53,47 @@ class TestRealHttpRequests:
         assert "upstream_status" not in wfe.details
         assert wfe.details.get("operation") == "station"
 
-    async def test_forecast_uses_better_forecast_with_station_query(self, upstream):
-        upstream.set_text("better_forecast", "{}")
-        with pytest.raises(WeatherFlowError):
-            await api_get_forecast(123, "fake-token")
+    async def test_forecast_decodes_real_payload(self, upstream):
+        upstream.set_json("better_forecast", raw_forecast())
+        result = await api_get_forecast(123, "fake-token")
         assert upstream.requests == [
             ("better_forecast", {"token": "fake-token", "station_id": "123"})
         ]
+        assert result["location_name"] == "Seattle"
+        assert len(result["forecast"]["daily"]) == 10
+        assert result["current_conditions"]["air_temperature"] == 72.0
+
+    async def test_forecast_malformed_is_invalid_response(self, upstream):
+        upstream.set_text("better_forecast", "{}")
+        with pytest.raises(WeatherFlowError) as excinfo:
+            await api_get_forecast(123, "fake-token")
+        assert excinfo.value.code is ErrorCode.UPSTREAM_INVALID_RESPONSE
+
+    async def test_forecast_unknown_enum_is_invalid_response(self, upstream):
+        payload = raw_forecast()
+        payload["current_conditions"]["pressure_trend"] = "sideways"
+        upstream.set_json("better_forecast", payload)
+        with pytest.raises(WeatherFlowError) as excinfo:
+            await api_get_forecast(123, "fake-token")
+        assert excinfo.value.code is ErrorCode.UPSTREAM_INVALID_RESPONSE
+
+    @pytest.mark.parametrize("stations", [None, {}, "x"])
+    async def test_non_array_stations_is_invalid_not_missing(self, upstream, stations):
+        body = {**STATIONS_BODY, "stations": stations}
+        upstream.set_json("stations", body)
+        upstream.set_json("stations/7", body)
+        for call in (lambda: api_get_stations("t"), lambda: api_get_station_id(7, "t")):
+            with pytest.raises(WeatherFlowError) as excinfo:
+                await call()
+            assert excinfo.value.code is ErrorCode.UPSTREAM_INVALID_RESPONSE
+
+    async def test_bad_status_code_is_invalid_response(self, upstream):
+        upstream.set_json(
+            "stations", {"stations": [], "status": {"status_code": "x", "status_message": ""}}
+        )
+        with pytest.raises(WeatherFlowError) as excinfo:
+            await api_get_stations("t")
+        assert excinfo.value.code is ErrorCode.UPSTREAM_INVALID_RESPONSE
 
     async def test_observation_returns_raw_payload_without_decoder_defaults(self, upstream):
         # #147: the weatherflow4py decoder would fill these with 0.

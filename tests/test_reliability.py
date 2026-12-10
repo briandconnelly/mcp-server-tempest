@@ -142,6 +142,16 @@ class TestPartialObservations:
         assert result["obs"][0]["wind_direction"] == 0
         assert result["obs"][0]["wind_direction_cardinal"] == "N"
 
+    async def test_fractional_integer_readings_are_truncated(self, upstream, detailed):
+        upstream.set_json(
+            OBS_PATH,
+            _raw_observation(relative_humidity=58.5, lightning_strike_last_distance=5.25),
+        )
+        result = await _call("tempest_get_observation", {"station_id": 12345, "detailed": detailed})
+        assert result["obs"][0]["relative_humidity"] == 58
+        if detailed:
+            assert result["obs"][0]["lightning_strike_last_distance"] == 5
+
     async def test_timestamp_only_observation(self, upstream, detailed):
         payload = copy.deepcopy(SAMPLE_OBSERVATION_DATA)
         payload["obs"] = [{"timestamp": 1700000000}]

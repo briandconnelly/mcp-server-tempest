@@ -6,6 +6,7 @@ mocks of them. Point the REST layer at it by patching
 ``mcp_server_tempest.rest._BASE_URL`` to :attr:`FakeUpstream.base_url`.
 """
 
+import copy
 import json
 from typing import Any
 
@@ -45,3 +46,18 @@ class FakeUpstream:
     async def stop(self) -> None:
         if self._runner is not None:
             await self._runner.cleanup()
+
+
+def raw_forecast() -> dict:
+    """SAMPLE_FORECAST_DATA plus the keys weatherflow4py's forecast decoder
+    requires of a real upstream body."""
+    from .test_server import SAMPLE_FORECAST_DATA
+
+    payload = copy.deepcopy(SAMPLE_FORECAST_DATA)
+    payload["units"].update(
+        units_air_density="kg/m3", units_brightness="lux", units_solar_radiation="w/m2"
+    )
+    payload["current_conditions"]["is_precip_local_day_rain_check"] = False
+    for hour in payload["forecast"]["hourly"]:
+        hour["precip_type"] = "rain"  # the decoder can't re-serialize null
+    return payload

@@ -65,9 +65,11 @@ _PARSE_FAILURE_EXCEPTIONS: tuple[type[Exception], ...] = (
     # syntactically valid body missing a required key raises KeyError; a
     # non-object body raises TypeError/AttributeError. These are caught only
     # around the decode call itself (see _decode), never around our own code.
+    # Scalar/enum coercion failures (e.g. int("x"), an unknown enum value).
     KeyError,
     TypeError,
     AttributeError,
+    ValueError,
 )
 
 
@@ -219,14 +221,31 @@ async def _fetch(
         ) from e
 
 
+def _decode_stations(operation: Operation, text: str) -> Any:
+    """Decode a stations payload, insisting `stations` is a JSON array.
+
+    The dataclass decoder coerces `{}` to `[]` and passes `null` through, which
+    would turn a malformed body into a misleading station_not_found.
+    """
+
+    def decode() -> Any:
+        data = json.loads(text)
+        if not isinstance(data, dict) or not isinstance(data.get("stations"), list):
+            raise TypeError("`stations` is not a JSON array")
+        return StationsResponseREST.from_dict(data)
+
+    return _decode(operation, decode)
+
+
 async def api_get_stations(token: str) -> dict:
     text = await _fetch(token, "stations", operation="stations")
-    return _decode("stations", lambda: StationsResponseREST.from_json(text).to_dict())
+    decoded = _decode_stations("stations", text)
+    return _decode("stations", decoded.to_dict)
 
 
 async def api_get_station_id(station_id: int, token: str) -> dict:
     text = await _fetch(token, f"stations/{station_id}", operation="station", station_id=station_id)
-    stations = _decode("station", lambda: StationsResponseREST.from_json(text).stations)
+    stations = _decode_stations("station", text).stations
     if not stations:
         raise WeatherFlowError(
             code=ErrorCode.STATION_NOT_FOUND,
