@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   marks every measurement except `timestamp` optional and non-nullable; only
   the `lightning_strike_last_epoch`/`lightning_strike_last_at` timestamps stay
   nullable (null in detailed mode when no strike is recorded). Fractional
-  values for integer readings are still truncated, as before.
+  values for integer readings (and `timestamp`) are still truncated, as before;
+  an epoch too large to render as a date reports `upstream_invalid_response`.
 - A missing sensor reading (e.g. `brightness`, or wind during a low-battery
   shutdown) no longer fails `tempest_get_observation` with `internal_error`;
   the remaining measurements are returned, and `wind_direction_cardinal` is

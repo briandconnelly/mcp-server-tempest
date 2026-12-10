@@ -401,6 +401,7 @@ class WeatherObservation(BaseModel):
     air_density: float | None = None
 
     @field_validator(
+        "timestamp",
         "relative_humidity",
         "precip_analysis_type_yesterday",
         "precip_minutes_local_day",
@@ -421,6 +422,19 @@ class WeatherObservation(BaseModel):
         single fractional reading can't reject the whole observation."""
         if isinstance(value, float) and math.isfinite(value):
             return int(value)
+        return value
+
+    @field_validator("timestamp", "lightning_strike_last_epoch")
+    @classmethod
+    def _representable_epoch(cls, value: int | None) -> int | None:
+        """Reject epochs that can't be rendered as RFC3339, so a bad upstream
+        value fails validation (upstream_invalid_response) instead of crashing
+        the `*_at` computed fields while the response is built."""
+        if value is not None:
+            try:
+                datetime.fromtimestamp(value, tz=UTC)
+            except (OverflowError, OSError, ValueError) as exc:
+                raise ValueError(f"epoch {value} is out of range") from exc
         return value
 
     @computed_field(description="RFC3339 UTC form of `timestamp`.")

@@ -152,6 +152,23 @@ class TestPartialObservations:
         if detailed:
             assert result["obs"][0]["lightning_strike_last_distance"] == 5
 
+    async def test_fractional_timestamp_is_truncated(self, upstream, detailed):
+        upstream.set_json(OBS_PATH, _raw_observation(timestamp=1700000000.75))
+        result = await _call("tempest_get_observation", {"station_id": 12345, "detailed": detailed})
+        assert result["obs"][0]["timestamp"] == 1700000000
+
+    @pytest.mark.parametrize("field", ["timestamp", "lightning_strike_last_epoch"])
+    async def test_out_of_range_epoch_is_upstream_invalid(self, upstream, detailed, field):
+        upstream.set_json(OBS_PATH, _raw_observation(**{field: 1e30}))
+        async with fastmcp.Client(mcp) as c:
+            result = await c.call_tool(
+                "tempest_get_observation",
+                {"station_id": 12345, "detailed": detailed},
+                raise_on_error=False,
+            )
+        assert result.is_error is True
+        assert result.structured_content["code"] == "upstream_invalid_response"
+
     async def test_timestamp_only_observation(self, upstream, detailed):
         payload = copy.deepcopy(SAMPLE_OBSERVATION_DATA)
         payload["obs"] = [{"timestamp": 1700000000}]
