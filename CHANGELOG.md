@@ -43,8 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its device. Output schemas no longer advertise fields every response
   strips (`created_epoch`, `share_with_*`, `icon`, `outdoor_keys`, ...),
   shrinking `tools/list`.
-- Disk-cached station data is no longer re-promoted into memory past
-  `WEATHERFLOW_DISK_CACHE_TTL`.
+- Station data is never served older than `WEATHERFLOW_DISK_CACHE_TTL`,
+  whichever cache layer holds it (previously a memory entry could outlive it).
+- `StationCapability.device_id` is optional, so a capability without one no
+  longer fails validation.
 - `tempest_get_observation` documents which pressure fields need
   `detailed=true`.
 

@@ -111,7 +111,8 @@ When `repair` is present, it is a ready-made retry: call `repair.tool` with `rep
 Translate it into plain language for the user — never surface the raw JSON.
 Act on the `code`:
 
-- `auth_missing`, `auth_invalid`, `auth_forbidden`: the `WEATHERFLOW_API_TOKEN` is missing, wrong, or lacks access.
+- `auth_forbidden` with a `repair`: the token lost access to that station; follow the repair (`tempest_get_stations(refresh=true)`) as for `station_not_found` below.
+- `auth_missing`, `auth_invalid`, `auth_forbidden` without a `repair`: the `WEATHERFLOW_API_TOKEN` is missing, wrong, or lacks access.
   Not retryable — tell the user to check their token configuration.
 - `invalid_argument`: a malformed argument was sent.
   `field` names the offending parameter (an unrecognized argument is named in `details.unknown_argument` instead); follow `repair` to retry once, or, if no `repair` is present, pick a valid value from `details.allowed` that matches the user's intent.

@@ -189,7 +189,7 @@ class StationCapability(BaseModel):
     """Station measurement capability"""
 
     capability: str
-    device_id: int
+    device_id: int | None = None
     environment: Environment
     agl: float | None = Field(None, description="Height above ground level in meters")
     show_precip_final: bool | None = None

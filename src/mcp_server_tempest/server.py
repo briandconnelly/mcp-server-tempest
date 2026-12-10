@@ -63,7 +63,7 @@ from jsonschema import Draft202012Validator
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
 from pydantic import BaseModel, Field, ValidationError
 
-from .cache import DiskCache
+from .cache import DISK_CACHE_TTL_DEFAULT, DiskCache
 from .errors import ErrorCode, WeatherFlowError, _new_request_id
 from .middleware import JSON_SCHEMA_DIALECT, TempestContractMiddleware
 from .models import (
@@ -282,16 +282,34 @@ def _meta_for(fetched: Fetched) -> dict:
 disk_cache: DiskCache | None = None
 
 
+def _station_ttl() -> int:
+    """WEATHERFLOW_DISK_CACHE_TTL: the freshness bound advertised for station
+    data, whichever cache layer serves it (same parsing as DiskCache)."""
+    dc = disk_cache
+    if dc is not None:
+        return dc.ttl
+    return _int_env("WEATHERFLOW_DISK_CACHE_TTL", DISK_CACHE_TTL_DEFAULT)
+
+
 def _promote_disk_hit(dc: DiskCache, key: str, model: Any, ts: float) -> None:
-    """Copy a disk-cache hit into the in-memory cache, but only when the disk
-    entry would outlive a full in-memory TTL. Otherwise promotion would extend
-    the entry past WEATHERFLOW_DISK_CACHE_TTL, the freshness bound the server
-    advertises for station data; the next call then reads disk again (and
-    finds it expired) instead.
+    """Copy a disk-cache hit into the in-memory cache. Its original fetch time
+    travels with it, so _fresh_station_hit still enforces the station bound."""
+    cache[key] = model
+    _fetch_times[key] = ts
+
+
+def _fresh_station_hit(key: str) -> bool:
+    """True when the in-memory station entry is within the station bound.
+
+    The memory cache's own TTL (WEATHERFLOW_CACHE_TTL) can exceed
+    WEATHERFLOW_DISK_CACHE_TTL, and a disk hit promoted near its expiry would
+    otherwise live a further memory TTL — either way station data could be
+    served older than advertised. Age is measured from the upstream fetch.
     """
-    if ts + dc.ttl - _now() >= _CACHE_TTL:
-        cache[key] = model
-        _fetch_times[key] = ts
+    if key not in cache:
+        return False
+    ts = _fetch_times.get(key)
+    return ts is not None and _now() - ts <= _station_ttl()
 
 
 _DEFAULT_FORECAST_HOURS = 6
@@ -1328,7 +1346,7 @@ async def _get_stations_data(
     """Shared logic for getting stations data."""
     token = _get_api_token()
 
-    if use_cache and "stations" in cache:
+    if use_cache and _fresh_station_hit("stations"):
         logger.debug("Using cached station data")
         return Fetched(cache["stations"], "memory", _fetch_times.get("stations"))
 
@@ -1363,7 +1381,7 @@ async def _get_station_details_data(
 
     cache_id = f"station_id_{station_id}"
 
-    if use_cache and cache_id in cache:
+    if use_cache and _fresh_station_hit(cache_id):
         logger.debug("Using cached station data for station %s", station_id)
         return Fetched(cache[cache_id], "memory", _fetch_times.get(cache_id))
 
@@ -1531,7 +1549,7 @@ async def get_station_details(
     need capabilities.
 
     Errors:
-    - station_not_found — invalid station_id; call tempest_get_stations
+    - station_not_found — follow `repair` (stations, refresh=true)
     - auth_missing/auth_invalid/auth_forbidden — token not set, rejected,
       or lacking access; see the error's hint
     - rate_limited, upstream_unavailable (temporary; retry, honoring
@@ -1641,7 +1659,7 @@ async def get_forecast(
     preferred units, read `station_units` from tempest_get_observation.
 
     Errors:
-    - station_not_found — invalid station_id; call tempest_get_stations
+    - station_not_found — follow `repair` (stations, refresh=true)
     - auth_missing/auth_invalid/auth_forbidden — token not set, rejected,
       or lacking access; see the error's hint
     - rate_limited, upstream_unavailable (temporary; retry, honoring
@@ -1803,7 +1821,7 @@ async def get_observation(
     values; convert to it when presenting to the user.
 
     Errors:
-    - station_not_found — invalid station_id; call tempest_get_stations
+    - station_not_found — follow `repair` (stations, refresh=true)
     - auth_missing/auth_invalid/auth_forbidden — token not set, rejected,
       or lacking access; see the error's hint
     - rate_limited, upstream_unavailable (temporary; retry, honoring
