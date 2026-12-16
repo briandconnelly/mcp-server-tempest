@@ -71,7 +71,9 @@ WeatherFlow Tempest weather-station data. It is a Python package
   enforces it), and regenerates `manifest.json`.
 - Release = push a `vX.Y.Z` tag; `release.yml` publishes to PyPI via OIDC
   trusted publishing, creates the GitHub Release, and attaches the `.mcpb`
-  bundle. See [`CHANGELOG.md`](CHANGELOG.md).
+  bundle. Nothing is published unless the version check, a non-empty
+  CHANGELOG section, the test suite, and a smoke test of the built wheel all
+  pass first. See [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Off-limits / handle with care
 

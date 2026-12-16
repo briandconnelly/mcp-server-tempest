@@ -1,7 +1,8 @@
 name: Release
 
 # Cut a release from a pushed v* tag:
-#   verify -> build -> publish to PyPI (OIDC) -> create GitHub Release -> attach .mcpb
+#   verify (versions, manifest, CHANGELOG notes, tests) -> build -> smoke-test
+#   the wheel -> publish to PyPI (OIDC) -> create GitHub Release -> attach .mcpb
 # A release is reduced to: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 #
 # NOTE: a GitHub Release created with GITHUB_TOKEN does NOT trigger other
@@ -25,6 +26,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # this job uploads an artifact
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv sync --group dev
 
@@ -58,53 +61,6 @@ jobs:
       - name: Manifest is in sync with pyproject
         run: uv run python scripts/gen_manifest.py --check
 
-  build:
-    needs: verify
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - name: Build sdist and wheel
-        run: uv build
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: dist
-          path: dist/
-          if-no-files-found: error
-
-  publish-pypi:
-    needs: build
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write # OIDC trusted publishing; no API token needed
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dist
-          path: dist/
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
-        with:
-          # Make reruns safe: if this version was already uploaded (e.g. a later
-          # job failed and the pipeline is rerun), treat it as a no-op instead
-          # of failing on PyPI's duplicate-file error.
-          skip-existing: true
-
-  create-release:
-    needs: publish-pypi
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write # create the release and upload assets
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dist
-          path: dist/
-
       - name: Extract CHANGELOG section for this version
         run: |
           version="${GITHUB_REF_NAME#v}"
@@ -128,16 +84,130 @@ jobs:
           print(body)
           PY
 
+      # create-release runs after publish-pypi; hand it notes already checked
+      # here so an empty section fails before anything is published.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
+      - name: Test suite passes on the tagged commit
+        run: uv run pytest
+
+  build:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Build sdist and wheel
+        run: uv build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions: {} # artifact only: no checkout, no token
+    steps:
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - name: Install the built wheel in a clean venv and call it over stdio
+        run: |
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          if [ "${#wheels[@]}" -ne 1 ]; then
+            echo "expected exactly one wheel, found ${#wheels[@]}: ${wheels[*]}"
+            exit 1
+          fi
+          venv="$RUNNER_TEMP/smoke-venv"
+          uv venv -p 3.13 "$venv"
+          uv pip install -p "$venv/bin/python" "${wheels[0]}"
+          cat > "$RUNNER_TEMP/smoke.py" <<'PY'
+          import asyncio
+          import os
+          import sys
+
+          from fastmcp import Client
+          from fastmcp.client.transports import StdioTransport
+
+
+          async def main(command: str, version: str) -> None:
+              # No WEATHERFLOW_API_TOKEN: tempest_get_capabilities needs none.
+              env = {"PATH": os.environ["PATH"]}
+              transport = StdioTransport(command=command, args=[], env=env)
+              async with Client(transport) as client:
+                  served = client.server_info.version
+                  result = await client.call_tool(
+                      "tempest_get_capabilities", {}, raise_on_error=False
+                  )
+              assert served == version, f"server reports {served!r}, tag is {version!r}"
+              assert result.is_error is False, result.content
+              caps = result.structured_content
+              assert caps["error_codes"] and caps["fingerprint"], caps
+              print(f"OK: installed {version} serves tempest_get_capabilities")
+
+
+          asyncio.run(main(sys.argv[1], sys.argv[2]))
+          PY
+          # Run outside any checkout so only the installed wheel is importable.
+          cd "$RUNNER_TEMP"
+          "$venv/bin/python" -I smoke.py "$venv/bin/mcp-server-tempest" "${GITHUB_REF_NAME#v}"
+
+  publish-pypi:
+    needs: [build, smoke]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write # OIDC trusted publishing; no API token needed
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          # Make reruns safe: if this version was already uploaded (e.g. a later
+          # job failed and the pipeline is rerun), treat it as a no-op instead
+          # of failing on PyPI's duplicate-file error.
+          skip-existing: true
+
+  create-release:
+    needs: publish-pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and upload assets
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+          path: .
+
       - name: Create GitHub Release (idempotent)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          if gh release view "$tag" >/dev/null 2>&1; then
+          # No checkout in this job, so name the repository explicitly.
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $tag already exists; uploading assets only."
-            gh release upload "$tag" dist/* --clobber
+            gh release upload "$tag" dist/* --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$tag" \
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
               --title "mcp-server-tempest $tag" \
               --notes-file release-notes.md \
               dist/*
