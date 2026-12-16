@@ -135,6 +135,13 @@ async def test_forecast_without_status_is_accepted(upstream):
 
 
 class TestStationMismatch:
+    @pytest.mark.parametrize("returned", [True, 12345.0, "12345", None])
+    async def test_observation_non_int_station_id_rejected(self, upstream, returned):
+        upstream.set_json(OBS_PATH, _observation(station_id=returned))
+        err = await _error("tempest_get_observation", {"station_id": 12345})
+        assert err["code"] == "upstream_invalid_response"
+        assert "observation_12345" not in server_module.cache
+
     async def test_observation_mismatch_not_cached(self, upstream):
         upstream.set_json(OBS_PATH, _observation(station_id=999))
         err = await _error("tempest_get_observation", {"station_id": 12345})
@@ -195,21 +202,31 @@ class TestStationMismatch:
         assert len(upstream.requests) == 2
 
 
+@pytest.mark.parametrize("tier", ["memory", "disk"])
 class TestPreexistingBadCacheEntries:
     """Entries written before these checks existed are treated as misses."""
 
-    async def test_cached_wrong_station_is_refetched(self, upstream, disk):
+    @staticmethod
+    def _seed(tier: str, key: str, model) -> None:
+        if tier == "memory":
+            server_module.cache[key] = model
+            server_module._fetch_times[key] = server_module._now()
+        else:
+            dc = server_module._get_disk_cache()
+            assert dc is not None
+            dc.set(key, model)
+
+    async def test_cached_wrong_station_is_refetched(self, upstream, disk, tier):
         wrong = StationResponse.model_validate(_raw_station(999)["stations"][0])
-        server_module.cache["station_id_12345"] = wrong
-        server_module._fetch_times["station_id_12345"] = server_module._now()
+        self._seed(tier, "station_id_12345", wrong)
         upstream.set_json("stations/12345", _raw_station(12345))
         result = await _call("tempest_get_station_details", {"station_id": 12345})
         assert result["station_id"] == 12345
         assert len(upstream.requests) == 1
 
-    async def test_cached_failed_stations_is_refetched(self, upstream, disk):
-        server_module.cache["stations"] = StationsResponse.model_validate(_stations(status=FAILED))
-        server_module._fetch_times["stations"] = server_module._now()
+    async def test_cached_failed_stations_is_refetched(self, upstream, disk, tier):
+        failed = StationsResponse.model_validate(_stations(status=FAILED))
+        self._seed(tier, "stations", failed)
         upstream.set_json("stations", _stations())
         await _call("tempest_get_stations", {})
         assert len(upstream.requests) == 1

@@ -349,7 +349,8 @@ async def api_get_observation(station_id: int, token: str) -> dict:
     )
     data = _load_object("observation", text)
     returned = data.get("station_id")
-    if returned != station_id:
+    # Strict: JSON true / 12345.0 compare equal to an int in Python.
+    if type(returned) is not int or returned != station_id:
         raise _invalid(
             "observation",
             "WeatherFlow API returned a different station than requested.",
