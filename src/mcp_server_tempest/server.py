@@ -67,10 +67,12 @@ from .cache import DISK_CACHE_TTL_DEFAULT, DiskCache
 from .errors import ErrorCode, WeatherFlowError, _new_request_id
 from .middleware import JSON_SCHEMA_DIALECT, TempestContractMiddleware
 from .models import (
+    OBSERVATION_VALUE_UNITS,
     ForecastResponse,
     ObservationResponse,
     StationResponse,
     StationsResponse,
+    Units,
 )
 from .rest import (
     ISSUES_URL as _ISSUES_URL,
@@ -1340,20 +1342,49 @@ def _parse_upstream(model_class: type[M], data: Any, operation: str) -> M:
         ) from exc
 
 
+def _strip_observation_units(raw: dict) -> dict:
+    """Remove an upstream `units` key so the result's `units` stays server-derived.
+
+    Observation values are always metric/SI (#160). A supplied `units` that
+    is not exactly that contract is rejected rather than allowed to relabel
+    the values.
+    """
+    if "units" not in raw:
+        return raw
+    rest = {k: v for k, v in raw.items() if k != "units"}
+    try:
+        supplied = Units.model_validate(raw["units"])
+    except ValidationError:
+        supplied = None
+    if supplied != OBSERVATION_VALUE_UNITS:
+        raise WeatherFlowError(
+            code=ErrorCode.UPSTREAM_INVALID_RESPONSE,
+            message="WeatherFlow observation declared units other than metric/SI.",
+            hint=f"Report at {_ISSUES_URL} if persistent.",
+            details={"operation": "observation"},
+        )
+    return rest
+
+
+def _valid_stations_hit(model: StationsResponse) -> bool:
+    # Entries cached before status checking (#161) may record a failure.
+    return model.status.status_code == 0
+
+
 async def _get_stations_data(
     ctx: Context | None, use_cache: bool = True
 ) -> Fetched[StationsResponse]:
     """Shared logic for getting stations data."""
     token = _get_api_token()
 
-    if use_cache and _fresh_station_hit("stations"):
+    if use_cache and _fresh_station_hit("stations") and _valid_stations_hit(cache["stations"]):
         logger.debug("Using cached station data")
         return Fetched(cache["stations"], "memory", _fetch_times.get("stations"))
 
     dc = _get_disk_cache()
     if use_cache and dc:
         hit = dc.get_with_age("stations", StationsResponse)
-        if hit is not None:
+        if hit is not None and _valid_stations_hit(hit[0]):
             model, ts = hit
             logger.debug("Using disk-cached station data")
             _promote_disk_hit(dc, "stations", model, ts)
@@ -1381,14 +1412,15 @@ async def _get_station_details_data(
 
     cache_id = f"station_id_{station_id}"
 
-    if use_cache and _fresh_station_hit(cache_id):
+    # A cached entry for another station (cached before #159) is a miss.
+    if use_cache and _fresh_station_hit(cache_id) and cache[cache_id].station_id == station_id:
         logger.debug("Using cached station data for station %s", station_id)
         return Fetched(cache[cache_id], "memory", _fetch_times.get(cache_id))
 
     dc = _get_disk_cache()
     if use_cache and dc:
         hit = dc.get_with_age(cache_id, StationResponse)
-        if hit is not None:
+        if hit is not None and hit[0].station_id == station_id:
             model, ts = hit
             logger.debug("Using disk-cached station data for station %s", station_id)
             _promote_disk_hit(dc, cache_id, model, ts)
@@ -1441,9 +1473,8 @@ async def _get_observation_data(
 
     await _notify_progress(ctx, progress=0, total=1)
     logger.debug("Getting observations for station %s via the Tempest API", station_id)
-    model = _parse_upstream(
-        ObservationResponse, await api_get_observation(station_id, token), "observation"
-    )
+    raw = _strip_observation_units(await api_get_observation(station_id, token))
+    model = _parse_upstream(ObservationResponse, raw, "observation")
     ts = _now()
     cache[cache_id] = model
     _fetch_times[cache_id] = ts
