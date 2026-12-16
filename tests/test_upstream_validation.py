@@ -135,7 +135,7 @@ async def test_forecast_without_status_is_accepted(upstream):
 
 
 class TestStationMismatch:
-    @pytest.mark.parametrize("returned", [True, 12345.0, "12345", None])
+    @pytest.mark.parametrize("returned", [True, 12345.0, 12345.9, "12345", None])
     async def test_observation_non_int_station_id_rejected(self, upstream, returned):
         upstream.set_json(OBS_PATH, _observation(station_id=returned))
         err = await _error("tempest_get_observation", {"station_id": 12345})
@@ -153,6 +153,16 @@ class TestStationMismatch:
         upstream.set_json(OBS_PATH, _observation())
         await _call("tempest_get_observation", {"station_id": 12345})
         assert len(upstream.requests) == 2
+
+    @pytest.mark.parametrize("returned", [12345.9, 12345.0, True, "12345", None])
+    async def test_station_details_non_int_station_id_rejected(self, upstream, disk, returned):
+        payload = _raw_station(12345)
+        payload["stations"][0]["station_id"] = returned
+        upstream.set_json("stations/12345", payload)
+        err = await _error("tempest_get_station_details", {"station_id": 12345})
+        assert err["code"] == "upstream_invalid_response"
+        assert "station_id_12345" not in server_module.cache
+        assert disk() == []
 
     async def test_station_details_mismatch_not_cached(self, upstream, disk):
         upstream.set_json("stations/12345", _raw_station(999))

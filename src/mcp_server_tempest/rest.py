@@ -234,6 +234,20 @@ def _check_status(operation: Operation, data: Any) -> None:
         )
 
 
+def _check_station_id(operation: Operation, requested: int, returned: Any) -> None:
+    """Require the raw JSON station_id to be exactly the requested int.
+
+    Strict on type: JSON true, 12345.0 and 12345.9 must not pass as 12345.
+    """
+    if type(returned) is not int or returned != requested:
+        raise _invalid(
+            operation,
+            "WeatherFlow API returned a different station than requested.",
+            requested_station_id=requested,
+            returned_station_id=returned if type(returned) is int else None,
+        )
+
+
 def _load_object(operation: Operation, text: str) -> dict:
     """Decode a JSON object body and check its status envelope."""
     data = _decode(operation, lambda: json.loads(text))
@@ -272,14 +286,12 @@ async def _fetch(
         ) from e
 
 
-def _decode_stations(operation: Operation, text: str) -> Any:
+def _decode_stations(operation: Operation, data: dict) -> Any:
     """Decode a stations payload, insisting `stations` is a JSON array.
 
     The dataclass decoder coerces `{}` to `[]` and passes `null` through, which
     would turn a malformed body into a misleading station_not_found.
     """
-
-    data = _load_object(operation, text)
 
     def decode() -> Any:
         if not isinstance(data.get("stations"), list):
@@ -291,13 +303,14 @@ def _decode_stations(operation: Operation, text: str) -> Any:
 
 async def api_get_stations(token: str) -> dict:
     text = await _fetch(token, "stations", operation="stations")
-    decoded = _decode_stations("stations", text)
+    decoded = _decode_stations("stations", _load_object("stations", text))
     return _decode("stations", decoded.to_dict)
 
 
 async def api_get_station_id(station_id: int, token: str) -> dict:
     text = await _fetch(token, f"stations/{station_id}", operation="station", station_id=station_id)
-    stations = _decode_stations("station", text).stations
+    data = _load_object("station", text)
+    stations = _decode_stations("station", data).stations
     if not stations:
         raise WeatherFlowError(
             code=ErrorCode.STATION_NOT_FOUND,
@@ -312,14 +325,8 @@ async def api_get_station_id(station_id: int, token: str) -> dict:
             # No upstream_status — the API returned 200 with an empty list.
             details={"operation": "station"},
         )
-    returned = stations[0].station_id
-    if returned != station_id:
-        raise _invalid(
-            "station",
-            "WeatherFlow API returned a different station than requested.",
-            requested_station_id=station_id,
-            returned_station_id=returned,
-        )
+    # Check the raw JSON id: the decoder coerces 12345.9 to 12345.
+    _check_station_id("station", station_id, data["stations"][0].get("station_id"))
     return _decode("station", lambda: stations[0].to_dict())
 
 
@@ -348,13 +355,5 @@ async def api_get_observation(station_id: int, token: str) -> dict:
         token, f"observations/station/{station_id}", operation="observation", station_id=station_id
     )
     data = _load_object("observation", text)
-    returned = data.get("station_id")
-    # Strict: JSON true / 12345.0 compare equal to an int in Python.
-    if type(returned) is not int or returned != station_id:
-        raise _invalid(
-            "observation",
-            "WeatherFlow API returned a different station than requested.",
-            requested_station_id=station_id,
-            returned_station_id=returned if isinstance(returned, int) else None,
-        )
+    _check_station_id("observation", station_id, data.get("station_id"))
     return data
