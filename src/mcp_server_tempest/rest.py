@@ -203,6 +203,64 @@ def _decode(operation: Operation, decode: Callable[[], T]) -> T:
         ) from exc
 
 
+def _invalid(operation: Operation, message: str, **details: Any) -> WeatherFlowError:
+    return WeatherFlowError(
+        code=ErrorCode.UPSTREAM_INVALID_RESPONSE,
+        message=message,
+        hint=f"Report at {ISSUES_URL} if persistent.",
+        details={"operation": operation, **details},
+    )
+
+
+def _check_status(operation: Operation, data: Any) -> None:
+    """Reject an HTTP 200 body whose `status` envelope declares failure.
+
+    An absent `status` is not checked (the forecast endpoint may omit it). A
+    present one must be an object whose `status_code` is the integer 0; any
+    other shape or code is upstream_invalid_response. The upstream
+    status_message is not echoed: it is arbitrary upstream text.
+    """
+    if not isinstance(data, dict) or "status" not in data:
+        return
+    status = data["status"]
+    code = status.get("status_code") if isinstance(status, dict) else None
+    if type(code) is not int:
+        raise _invalid(operation, "WeatherFlow API response had a malformed status.")
+    if code != 0:
+        raise _invalid(
+            operation,
+            "WeatherFlow API reported a failure status.",
+            upstream_status_code=code,
+        )
+
+
+def _check_station_id(operation: Operation, requested: int, returned: Any) -> None:
+    """Require the raw JSON station_id to be exactly the requested int.
+
+    Strict on type: JSON true, 12345.0 and 12345.9 must not pass as 12345.
+    """
+    if type(returned) is not int or returned != requested:
+        raise _invalid(
+            operation,
+            "WeatherFlow API returned a different station than requested.",
+            requested_station_id=requested,
+            returned_station_id=returned if type(returned) is int else None,
+        )
+
+
+def _load_object(operation: Operation, text: str) -> dict:
+    """Decode a JSON object body and check its status envelope."""
+    data = _decode(operation, lambda: json.loads(text))
+    if not isinstance(data, dict):
+        raise _invalid(
+            operation,
+            "Failed to parse WeatherFlow API response.",
+            exception_type=type(data).__name__,
+        )
+    _check_status(operation, data)
+    return data
+
+
 async def _fetch(
     token: str,
     endpoint: str,
@@ -228,7 +286,7 @@ async def _fetch(
         ) from e
 
 
-def _decode_stations(operation: Operation, text: str) -> Any:
+def _decode_stations(operation: Operation, data: dict) -> Any:
     """Decode a stations payload, insisting `stations` is a JSON array.
 
     The dataclass decoder coerces `{}` to `[]` and passes `null` through, which
@@ -236,8 +294,7 @@ def _decode_stations(operation: Operation, text: str) -> Any:
     """
 
     def decode() -> Any:
-        data = json.loads(text)
-        if not isinstance(data, dict) or not isinstance(data.get("stations"), list):
+        if not isinstance(data.get("stations"), list):
             raise TypeError("`stations` is not a JSON array")
         return StationsResponseREST.from_dict(data)
 
@@ -246,13 +303,14 @@ def _decode_stations(operation: Operation, text: str) -> Any:
 
 async def api_get_stations(token: str) -> dict:
     text = await _fetch(token, "stations", operation="stations")
-    decoded = _decode_stations("stations", text)
+    decoded = _decode_stations("stations", _load_object("stations", text))
     return _decode("stations", decoded.to_dict)
 
 
 async def api_get_station_id(station_id: int, token: str) -> dict:
     text = await _fetch(token, f"stations/{station_id}", operation="station", station_id=station_id)
-    stations = _decode_stations("station", text).stations
+    data = _load_object("station", text)
+    stations = _decode_stations("station", data).stations
     if not stations:
         raise WeatherFlowError(
             code=ErrorCode.STATION_NOT_FOUND,
@@ -267,6 +325,8 @@ async def api_get_station_id(station_id: int, token: str) -> dict:
             # No upstream_status — the API returned 200 with an empty list.
             details={"operation": "station"},
         )
+    # Check the raw JSON id: the decoder coerces 12345.9 to 12345.
+    _check_station_id("station", station_id, data["stations"][0].get("station_id"))
     return _decode("station", lambda: stations[0].to_dict())
 
 
@@ -278,7 +338,8 @@ async def api_get_forecast(station_id: int, token: str) -> dict:
         station_id=station_id,
         params={"station_id": station_id},
     )
-    return _decode("forecast", lambda: WeatherDataForecastREST.from_json(text).to_dict())
+    data = _load_object("forecast", text)
+    return _decode("forecast", lambda: WeatherDataForecastREST.from_dict(data).to_dict())
 
 
 async def api_get_observation(station_id: int, token: str) -> dict:
@@ -293,12 +354,6 @@ async def api_get_observation(station_id: int, token: str) -> dict:
     text = await _fetch(
         token, f"observations/station/{station_id}", operation="observation", station_id=station_id
     )
-    data = _decode("observation", lambda: json.loads(text))
-    if not isinstance(data, dict):
-        raise WeatherFlowError(
-            code=ErrorCode.UPSTREAM_INVALID_RESPONSE,
-            message="Failed to parse WeatherFlow API response.",
-            hint=f"Report at {ISSUES_URL} if persistent.",
-            details={"operation": "observation", "exception_type": type(data).__name__},
-        )
+    data = _load_object("observation", text)
+    _check_station_id("observation", station_id, data.get("station_id"))
     return data

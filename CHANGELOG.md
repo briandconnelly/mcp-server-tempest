@@ -52,6 +52,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Upstream responses are validated before they are returned or cached. An
+  HTTP 200 body whose `status.status_code` is non-zero or malformed (#161),
+  an observation or station-details response for a different station than
+  requested (#159), and an observation carrying a `units` key other than
+  metric/SI (#160) now return `upstream_invalid_response`. A failed
+  `refresh=true` fetch leaves the existing cache entry in place. Cached
+  station details for the wrong station, and a cached station list with a
+  failure status, are refetched.
 - Observations no longer report `0` for a reading the station did not send.
   The upstream decoder filled missing precipitation and lightning counters
   with zero; observations are now validated from the raw payload, and an

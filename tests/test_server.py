@@ -12,7 +12,7 @@ from fastmcp.tools.base import ToolResult
 import mcp_server_tempest.server as server_module
 from mcp_server_tempest.cache import DiskCache
 from mcp_server_tempest.errors import ErrorCode, WeatherFlowError
-from mcp_server_tempest.models import WeatherObservation
+from mcp_server_tempest.models import StationResponse, StationsResponse, WeatherObservation
 from mcp_server_tempest.server import (
     _FORECAST_SCHEMA,
     _OBSERVATION_SCHEMA,
@@ -330,11 +330,12 @@ class TestGetStationsData:
             mock_ctx.report_progress.assert_any_call(progress=1, total=1)
 
     async def test_returns_cached_data(self, mock_ctx, caplog):
-        cache["stations"] = "cached_value"
+        cached = StationsResponse.model_validate(SAMPLE_STATION_DATA)
+        cache["stations"] = cached
         server_module._fetch_times["stations"] = server_module._now()
         with caplog.at_level(logging.DEBUG, logger="mcp_server_tempest.server"):
             result = (await _get_stations_data(mock_ctx, use_cache=True)).data
-        assert result == "cached_value"
+        assert result is cached
         # Fetch events go to the stderr logger, not client logging (SEP-2577).
         assert "Using cached station data" in caplog.messages
         mock_ctx.info.assert_not_called()
@@ -369,20 +370,27 @@ class TestGetStationDetailsData:
             mock_ctx.report_progress.assert_any_call(progress=1, total=1)
 
     async def test_returns_cached_data(self, mock_ctx):
-        cache["station_id_12345"] = "cached_station"
+        cached = StationResponse.model_validate(SAMPLE_SINGLE_STATION_DATA)
+        cache["station_id_12345"] = cached
         server_module._fetch_times["station_id_12345"] = server_module._now()
         result = (await _get_station_details_data(12345, mock_ctx, use_cache=True)).data
-        assert result == "cached_station"
+        assert result is cached
 
     async def test_different_station_ids_cached_separately(self, mock_ctx):
-        cache["station_id_111"] = "station_a"
-        cache["station_id_222"] = "station_b"
+        station_a = StationResponse.model_validate(
+            {**SAMPLE_SINGLE_STATION_DATA, "station_id": 111}
+        )
+        station_b = StationResponse.model_validate(
+            {**SAMPLE_SINGLE_STATION_DATA, "station_id": 222}
+        )
+        cache["station_id_111"] = station_a
+        cache["station_id_222"] = station_b
         for key in ("station_id_111", "station_id_222"):
             server_module._fetch_times[key] = server_module._now()
         result_a = (await _get_station_details_data(111, mock_ctx, use_cache=True)).data
         result_b = (await _get_station_details_data(222, mock_ctx, use_cache=True)).data
-        assert result_a == "station_a"
-        assert result_b == "station_b"
+        assert result_a is station_a
+        assert result_b is station_b
 
     async def test_handles_none_ctx(self):
         with patch(
@@ -2353,9 +2361,10 @@ class TestReviewFixes:
         api.assert_awaited_once()
         assert result.stations[0].station_id == 12345
         # Within the bound, the memory entry is used.
-        cache["stations"] = "fresh"
+        fresh = StationsResponse.model_validate(SAMPLE_STATION_DATA)
+        cache["stations"] = fresh
         server_module._fetch_times["stations"] = server_module._now() - 10
-        assert (await _get_stations_data(mock_ctx)).data == "fresh"
+        assert (await _get_stations_data(mock_ctx)).data is fresh
 
     async def test_station_refresh_bypasses_disk(self, mock_ctx, tmp_path, monkeypatch):
         monkeypatch.setattr(

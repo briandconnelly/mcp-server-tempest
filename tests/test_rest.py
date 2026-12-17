@@ -97,9 +97,10 @@ class TestRealHttpRequests:
 
     async def test_observation_returns_raw_payload_without_decoder_defaults(self, upstream):
         # #147: the weatherflow4py decoder would fill these with 0.
-        upstream.set_json("observations/station/12345", {"obs": [{"timestamp": 1}]})
+        body = {"station_id": 12345, "obs": [{"timestamp": 1}]}
+        upstream.set_json("observations/station/12345", body)
         result = await api_get_observation(12345, "fake-token")
-        assert result == {"obs": [{"timestamp": 1}]}
+        assert result == body
         assert upstream.requests[0][0] == "observations/station/12345"
 
     @pytest.mark.parametrize("body", ["{not json", "[1, 2]", "null"])
