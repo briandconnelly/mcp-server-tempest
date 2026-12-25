@@ -27,6 +27,28 @@ def _cardinal(degrees: float) -> str:
     return _CARDINAL_POINTS[int((degrees % 360) / 22.5 + 0.5) % 16]
 
 
+def _truncate_fractional(value: object) -> object:
+    """Accept a fractional upstream value for an integer reading, truncating
+    it (e.g. humidity 58.5 -> 58), so a single fractional reading can't reject
+    the whole response. Only for readings that are integers by nature; a
+    measurement that can be fractional is typed float and kept exact."""
+    if isinstance(value, float) and math.isfinite(value):
+        return int(value)
+    return value
+
+
+def _representable_epoch(value: int | None) -> int | None:
+    """Reject epochs that can't be rendered as RFC3339, so a bad upstream
+    value fails validation (upstream_invalid_response) instead of crashing
+    the `*_at` computed fields while the response is built."""
+    if value is not None:
+        try:
+            datetime.fromtimestamp(value, tz=UTC)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise ValueError(f"epoch {value} is out of range") from exc
+    return value
+
+
 # Enums for better type safety
 class DeviceType(str, Enum):
     TEMPEST = "ST"  # Tempest outdoor sensor
@@ -105,9 +127,8 @@ class Units(BaseModel):
 
 # Units of the numeric values in an observation payload. WeatherFlow's
 # /observations/station endpoint reports SI/metric values; `station_units` in
-# the same payload is the station owner's *display preference* (weatherflow4py
-# StationUnits: "the units of the Station's owner, not the units of the
-# observation values"). Confirmed live 2026-09-27: an imperial-preference
+# the same payload is the station owner's *display preference*, not the units
+# of the observation values. Confirmed live 2026-09-27: an imperial-preference
 # station returned air_temperature 12.5 beside units_temp "f" while the
 # forecast snapshot read 12 °C.
 OBSERVATION_VALUE_UNITS = Units(
@@ -160,6 +181,14 @@ class Device(BaseModel):
     serial_number: str | None = Field(None, description="Device serial number (None if inactive)")
     firmware_revision: str
     hardware_revision: str
+
+    @field_validator("firmware_revision", "hardware_revision", mode="before")
+    @classmethod
+    def _revision_as_text(cls, value: object) -> object:
+        # Revisions are version labels; upstream sends them as strings, but a
+        # bare number ("174" vs 174) names the same revision.
+        return str(value) if type(value) is int else value
+
     device_meta: DeviceMeta
     device_settings: DeviceSettings | None = None
 
@@ -181,7 +210,9 @@ class StationItem(BaseModel):
     station_item_id: int
     location_id: int
     location_item_id: int
-    device_id: int
+    device_id: int | None = Field(
+        None, description="Device reporting this item; null when upstream names none"
+    )
     sort: int | None = None
 
 
@@ -239,6 +270,24 @@ class DailyForecast(BaseModel):
     sunrise: int = Field(description="Unix timestamp for sunrise")
     sunset: int = Field(description="Unix timestamp for sunset")
 
+    @field_validator(
+        "day_num",
+        "day_start_local",
+        "month_num",
+        "precip_probability",
+        "sunrise",
+        "sunset",
+        mode="before",
+    )
+    @classmethod
+    def _integer_reading(cls, value: object) -> object:
+        return _truncate_fractional(value)
+
+    @field_validator("day_start_local", "sunrise", "sunset")
+    @classmethod
+    def _epoch(cls, value: int) -> int | None:
+        return _representable_epoch(value)
+
     @computed_field(description="RFC3339 UTC form of `day_start_local` (local midnight).")
     @property
     def day_start_at(self) -> str:
@@ -275,6 +324,18 @@ class HourlyForecast(BaseModel):
     icon: str
     feels_like: float = Field(description="Apparent temperature")
     uv: float = Field(ge=0)
+
+    @field_validator(
+        "local_day", "local_hour", "time", "precip_probability", "relative_humidity", mode="before"
+    )
+    @classmethod
+    def _integer_reading(cls, value: object) -> object:
+        return _truncate_fractional(value)
+
+    @field_validator("time")
+    @classmethod
+    def _epoch(cls, value: int) -> int | None:
+        return _representable_epoch(value)
 
     @computed_field(description="RFC3339 UTC form of `time` (start of the forecast hour).")
     @property
@@ -314,6 +375,26 @@ class CurrentConditions(BaseModel):
     precip_accum_last_1hr: float | None = None
     precip_accum_local_day: float | None = None
     precip_accum_local_yesterday: float | None = None
+
+    @field_validator(
+        "relative_humidity",
+        "uv",
+        "time",
+        "lightning_strike_last_epoch",
+        "lightning_strike_last_distance",
+        "lightning_strike_count",
+        "lightning_strike_count_last_1hr",
+        "lightning_strike_count_last_3hr",
+        mode="before",
+    )
+    @classmethod
+    def _integer_reading(cls, value: object) -> object:
+        return _truncate_fractional(value)
+
+    @field_validator("time", "lightning_strike_last_epoch")
+    @classmethod
+    def _epoch(cls, value: int | None) -> int | None:
+        return _representable_epoch(value)
 
     @computed_field(description="RFC3339 UTC form of `time`.")
     @property
@@ -416,26 +497,13 @@ class WeatherObservation(BaseModel):
         mode="before",
     )
     @classmethod
-    def _truncate_fractional(cls, value: object) -> object:
-        """Accept fractional upstream values for integer readings, truncating
-        them as the weatherflow4py decoder did (e.g. humidity 58.5 -> 58), so a
-        single fractional reading can't reject the whole observation."""
-        if isinstance(value, float) and math.isfinite(value):
-            return int(value)
-        return value
+    def _integer_reading(cls, value: object) -> object:
+        return _truncate_fractional(value)
 
     @field_validator("timestamp", "lightning_strike_last_epoch")
     @classmethod
-    def _representable_epoch(cls, value: int | None) -> int | None:
-        """Reject epochs that can't be rendered as RFC3339, so a bad upstream
-        value fails validation (upstream_invalid_response) instead of crashing
-        the `*_at` computed fields while the response is built."""
-        if value is not None:
-            try:
-                datetime.fromtimestamp(value, tz=UTC)
-            except (OverflowError, OSError, ValueError) as exc:
-                raise ValueError(f"epoch {value} is out of range") from exc
-        return value
+    def _epoch(cls, value: int | None) -> int | None:
+        return _representable_epoch(value)
 
     @computed_field(description="RFC3339 UTC form of `timestamp`.")
     @property

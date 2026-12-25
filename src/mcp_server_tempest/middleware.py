@@ -12,9 +12,16 @@ import logging
 import re
 from collections.abc import Mapping, Sequence
 
-from fastmcp.exceptions import NotFoundError
+from fastmcp.exceptions import DisabledError, MCPError, NotFoundError
 from fastmcp.exceptions import ValidationError as FastMCPValidationError
 from fastmcp.server.middleware import Middleware, MiddlewareContext
+from mcp_types import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    ResourcesCapability,
+    ServerCapabilities,
+    ToolsCapability,
+)
 from pydantic import TypeAdapter, ValidationError
 
 from .errors import (
@@ -29,6 +36,35 @@ from .errors import (
 logger = logging.getLogger(__name__)
 
 JSON_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
+
+# Capabilities FastMCP advertises for every server that this one does not
+# use: it registers no prompts and no MCP Apps UI resources, sends no client
+# log notifications, and its tool and resource catalogs never change while
+# the process runs, so there is nothing to subscribe to or be notified of.
+UI_EXTENSION_ID = "io.modelcontextprotocol/ui"
+
+
+def served_capabilities(capabilities: ServerCapabilities) -> ServerCapabilities:
+    """Narrow FastMCP's advertisement to what this server actually serves.
+
+    Anything not named here (experimental capabilities, other extensions,
+    capabilities a later FastMCP adds) passes through untouched.
+    """
+    extensions = {
+        key: value
+        for key, value in (capabilities.extensions or {}).items()
+        if key != UI_EXTENSION_ID
+    }
+    return capabilities.model_copy(
+        update={
+            "logging": None,
+            "prompts": None,
+            "resources": ResourcesCapability(subscribe=False, list_changed=False),
+            "tools": ToolsCapability(list_changed=False),
+            "extensions": extensions or None,
+        }
+    )
+
 
 _UNKNOWN_ARGUMENT_TYPES = frozenset({"extra_forbidden", "unexpected_keyword_argument"})
 _BOUND_KEYS = ("le", "ge")
@@ -54,8 +90,7 @@ def _error_name(err: Mapping) -> str | None:
     return str(loc[-1]) if loc else None
 
 
-_SCALAR_ADAPTERS: dict[str, TypeAdapter] = {
-    "integer": TypeAdapter(int),
+_LAX_ADAPTERS: dict[str, TypeAdapter] = {
     "boolean": TypeAdapter(bool),
     "number": TypeAdapter(float),
 }
@@ -65,11 +100,13 @@ def _typed_value(prop: object, value: object) -> int | float | bool | None:
     """The caller's value in the typed form the tool validated it into, or
     None when that form is unknown.
 
-    Pydantic validates tool inputs in lax mode, so a still-valid argument may
-    arrive as a string ("1", "true"). It is re-coerced through the published
-    property's scalar type — the same lax coercion that accepted it — so the
-    repair preserves it typed. The result is never a string: a value that
-    passed int/bool/float validation is digits or a bool, never secret text.
+    Every published integer input is validated strictly, so only a real int
+    (never a bool, string or float) is a still-valid integer argument.
+    Booleans are validated in lax mode, so a still-valid one may arrive as a
+    string ("true"); it is re-coerced through the same lax coercion that
+    accepted it, so the repair preserves it typed. The result is never a
+    string: a value that passed validation is a number or a bool, never
+    secret text.
     """
     if not isinstance(prop, Mapping):
         return None
@@ -79,7 +116,10 @@ def _typed_value(prop: object, value: object) -> int | float | bool | None:
     types = {m.get("type") for m in members if isinstance(m, Mapping)} - {"null"}
     if len(types) != 1:
         return None
-    adapter = _SCALAR_ADAPTERS.get(str(next(iter(types))))
+    kind = str(next(iter(types)))
+    if kind == "integer":
+        return value if type(value) is int else None
+    adapter = _LAX_ADAPTERS.get(kind)
     if adapter is None:
         return None
     try:
@@ -294,6 +334,56 @@ class TempestContractMiddleware(Middleware):
         wfe = _validation_error_to_weatherflow(exc, tool_name, arguments, schema)
         logger.warning("rid=%s code=%s field=%s", rid, wfe.code.value, wfe.field_name)
         return wfe.to_tool_result(rid)
+
+    async def on_read_resource(self, context: MiddlewareContext, call_next):
+        """Carry the error envelope in JSON-RPC `error.data` on a failed read.
+
+        resources/read is not a tool call, so a failure is a JSON-RPC error
+        rather than an isError result. Without this, FastMCP answers an
+        unknown URI with a bare message that reflects the caller's URI and
+        has no symbolic code or repair. The URI is caller-controlled text, so
+        it is neither echoed nor logged.
+        """
+        try:
+            return await call_next(context)
+        except (NotFoundError, DisabledError):
+            rid = _new_request_id()
+            wfe = WeatherFlowError(
+                code=ErrorCode.RESOURCE_NOT_FOUND,
+                message="No resource with that URI exists on this server.",
+                hint=(
+                    "tempest://capabilities is the only resource; follow `repair` "
+                    "for the same content from a tool."
+                ),
+                field_name="uri",
+                repair=repair_call("read_capabilities", "tempest_get_capabilities"),
+            )
+            logger.warning("rid=%s code=%s", rid, wfe.code.value)
+            raise MCPError(INVALID_PARAMS, wfe.message, wfe.to_rpc_data(rid)) from None
+        except MCPError:
+            raise
+        except Exception as exc:
+            rid = _new_request_id()
+            wfe = WeatherFlowError(
+                code=ErrorCode.INTERNAL_ERROR,
+                message="Unexpected server error.",
+                hint=f"Check server logs for request_id={rid}.",
+            )
+            logger.error("rid=%s resource read failed: %s", rid, type(exc).__name__)
+            raise MCPError(INTERNAL_ERROR, wfe.message, wfe.to_rpc_data(rid)) from None
+
+    async def on_initialize(self, context: MiddlewareContext, call_next):
+        result = await call_next(context)
+        if result is None:
+            return result
+        return result.model_copy(update={"capabilities": served_capabilities(result.capabilities)})
+
+    async def on_discover(self, context: MiddlewareContext, call_next):
+        result = await call_next(context)
+        capabilities = getattr(result, "capabilities", None)
+        if not isinstance(capabilities, ServerCapabilities):
+            return result  # an extension-owned result type; not ours to edit
+        return result.model_copy(update={"capabilities": served_capabilities(capabilities)})
 
     async def on_list_tools(self, context: MiddlewareContext, call_next):
         tools = await call_next(context)

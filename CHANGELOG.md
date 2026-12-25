@@ -28,8 +28,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instructions and in the capability contract's `caching` section, so the
   capability fingerprint changes.
 
+- Reading an unknown resource URI returns the error envelope in JSON-RPC
+  `error.data` (new code `resource_not_found`, JSON-RPC `-32602`) with a
+  `repair` to `tempest_get_capabilities`, instead of FastMCP's bare message.
+  On this carrier the code and message are spelled `machine_code` and
+  `human_message`. The requested URI is not echoed, since it is
+  caller-supplied text.
+- Server display metadata for client pickers: `description`, `website_url`
+  and an icon.
+
 ### Changed
 
+- **Breaking:** `hours` and `days` on `tempest_get_forecast` are validated
+  strictly, like `station_id`: `true`, `"3"` and `3.0` are rejected instead of
+  being coerced (`true` used to mean 1 hour and `false` to drop the series).
+  Such a value gets no `repair`; `details.allowed` gives the bounds.
+- **Breaking:** every error carries `retry_after_ms`. It was omitted when
+  `temporary` was false; it is now always present and `null` unless the error
+  is temporary with a known delay.
+- **Breaking:** forecast values are no longer passed through the
+  `weatherflow4py` decoder before validation, which had altered them:
+  - `current_conditions.precip_accum_local_day` and
+    `precip_accum_local_yesterday` keep their fractions (1.9 was reported
+    as 1).
+  - Lightning counts and distance WeatherFlow did not report are omitted
+    (null with `detailed=true`) instead of `0`, so a present `0` is a
+    measured zero.
+  - `current_conditions.lightning_strike_count` and `precip_accum_last_1hr`
+    are populated; the decoder dropped them, so they were always null.
+  - `precip_type` is WeatherFlow's own string. It is no longer rewritten
+    (`mixed_winter_precip` became `sleet`; an absent or unrecognized value
+    became `none`).
+  - An unrecognized `conditions`, `icon` or wind-direction string no longer
+    fails the whole forecast with `upstream_invalid_response`.
+  - The forecast's `units.units_direction` is validated like the other
+    units, so an unrecognized value reports `upstream_invalid_response`; the
+    decoder dropped the field.
+- **Breaking:** a station item with no `device_id` reports `null` instead of
+  `-1`. Station data cached on disk before this change keeps the old `-1`
+  until it expires (`WEATHERFLOW_DISK_CACHE_TTL`) or is fetched with
+  `refresh=true`.
+- The server advertises only what it serves. `prompts`, `logging` and the
+  MCP Apps UI extension are no longer advertised, and `tools.listChanged`,
+  `resources.listChanged` and `resources.subscribe` are `false`; FastMCP
+  advertised all of them by default although this server uses none. The
+  capability summary's `protocol.advertised_capabilities` states this.
+- Instructions are shorter (about 3,800 characters, from 5,800) so the whole
+  text fits Claude Code's 4,096-character default. The cache directory and
+  size, the list cache hint, and the protocol paragraph moved to the
+  capability summary; the caching rule is now a directive about when to pass
+  `refresh=true`.
+- `tools/list` is about 1.2 KB smaller: nullable scalar fields in output
+  schemas use `{"type": [T, "null"]}` instead of an `anyOf` union,
+  `default: null` annotations are dropped, and each tool's error list is
+  compressed.
+- `tempest_get_observation` lists every kind of field that needs
+  `detailed=true`, not only the derived metrics.
+- `fingerprint_covers` states what the fingerprint does not hash (the
+  capability advertisement and display metadata). The fingerprint value
+  changes with this release.
+- Tools share one HTTP session for the life of the server, so back-to-back
+  calls reuse a connection.
+- Requires FastMCP 4.2.11 or later. `weatherflow4py` and `marshmallow` are no
+  longer dependencies; `aiohttp` is now a direct one.
 - **Breaking:** `invalid_argument` repairs no longer silently drop an
   unusable optional value (which applied its default — e.g. a bad `refresh`
   became `refresh=false`). Such errors carry no `repair`; `details.allowed`
@@ -52,6 +113,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A cache entry expiring between the server's membership check and its read
+  no longer fails the call with `internal_error`; each lookup reads the cache
+  once.
+- A response containing a number JSON cannot represent (an overflowing
+  literal such as `1e400`, `NaN`, `Infinity`) reports
+  `upstream_invalid_response`. It used to be cached and then fail every call
+  with `internal_error` until the entry expired.
 - Upstream responses are validated before they are returned or cached. An
   HTTP 200 body whose `status.status_code` is non-zero or malformed (#161),
   an observation or station-details response for a different station than

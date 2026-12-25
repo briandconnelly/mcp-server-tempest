@@ -1,7 +1,7 @@
 """Loopback WeatherFlow REST fixture server for raw-HTTP tests.
 
 Serves canned bodies over real HTTP so tests exercise the server's own
-transport and decode path (including weatherflow4py's decoders) rather than
+transport and decode path rather than
 mocks of them. Point the REST layer at it by patching
 ``mcp_server_tempest.rest._BASE_URL`` to :attr:`FakeUpstream.base_url`.
 """
@@ -49,8 +49,8 @@ class FakeUpstream:
 
 
 def raw_forecast() -> dict:
-    """SAMPLE_FORECAST_DATA plus the keys weatherflow4py's forecast decoder
-    requires of a real upstream body."""
+    """SAMPLE_FORECAST_DATA plus keys a real upstream body carries that the
+    sample omits."""
     from .test_server import SAMPLE_FORECAST_DATA
 
     payload = copy.deepcopy(SAMPLE_FORECAST_DATA)
@@ -59,5 +59,5 @@ def raw_forecast() -> dict:
     )
     payload["current_conditions"]["is_precip_local_day_rain_check"] = False
     for hour in payload["forecast"]["hourly"]:
-        hour["precip_type"] = "rain"  # the decoder can't re-serialize null
+        hour["precip_type"] = "rain"
     return payload

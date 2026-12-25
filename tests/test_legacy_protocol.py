@@ -146,3 +146,118 @@ async def test_handshake_era_has_no_cache_hint():
     for method, r in results.items():
         assert r.ttl_ms == 0, method
         assert r.cache_scope == "private", method
+
+
+# -- review-neon F3: advertise only what the server serves --------------------
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_advertised_capabilities_are_exactly_what_is_served(mode):
+    # FastMCP advertises prompts, logging, change notifications, resource
+    # subscriptions and the MCP Apps UI extension for every server. This one
+    # uses none of them, so the advertisement is narrowed; pinning the exact
+    # value makes a FastMCP upgrade that changes it fail here.
+    async with fastmcp.Client(mcp, mode=mode) as c:
+        caps = c.initialize_result.capabilities if mode == "legacy" else c.server_capabilities
+    assert caps.model_dump(mode="json", by_alias=True, exclude_none=True) == {
+        "resources": {"subscribe": False, "listChanged": False},
+        "tools": {"listChanged": False},
+    }
+
+
+def test_capability_filter_keeps_what_it_does_not_name():
+    from mcp_types import CompletionsCapability, ServerCapabilities
+
+    from mcp_server_tempest.middleware import UI_EXTENSION_ID, served_capabilities
+
+    out = served_capabilities(
+        ServerCapabilities(
+            completions=CompletionsCapability(),
+            experimental={"x": {}},
+            extensions={UI_EXTENSION_ID: {}, "com.example/other": {"a": 1}},
+        )
+    )
+    assert out.completions is not None
+    assert out.experimental == {"x": {}}
+    assert out.extensions == {"com.example/other": {"a": 1}}
+
+
+def test_capability_summary_describes_the_advertisement():
+    text = server_module._MCP_PROTOCOL["advertised_capabilities"]
+    for phrase in ("tools and resources only", "listChanged", "resources.subscribe", "false"):
+        assert phrase in text
+
+
+# -- review-neon F8: display metadata -----------------------------------------
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_server_info_carries_display_metadata(mode):
+    async with fastmcp.Client(mcp, mode=mode) as c:
+        info = c.initialize_result.server_info if mode == "legacy" else c.server_info
+    assert info.name == "WeatherFlow Tempest"
+    assert info.description and "read-only" in info.description.lower()
+    assert info.website_url == "https://github.com/briandconnelly/mcp-server-tempest"
+    assert [(i.src, i.mime_type) for i in info.icons] == [(server_module._ICON_URL, "image/png")]
+    assert server_module._ICON_URL.startswith("https://") and server_module._ICON_URL.endswith(
+        "icon.png"
+    )
+
+
+# -- review-neon F2: resource-read failures carry the error envelope ----------
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_unknown_resource_returns_envelope_in_error_data(mode):
+    from fastmcp.exceptions import MCPError
+
+    uri = "tempest://sk-secret-looking-value"
+    async with fastmcp.Client(mcp, mode=mode) as c:
+        with pytest.raises(MCPError) as excinfo:
+            await c.read_resource(uri)
+        err = excinfo.value.error
+        data = err.data
+        assert err.code == -32602
+        assert data["machine_code"] == "resource_not_found"
+        assert data["human_message"] == err.message
+        assert "code" not in data and "message" not in data
+        assert data["temporary"] is False
+        assert data["retry_after_ms"] is None
+        assert data["field"] == "uri"
+        assert data["request_id"]
+        # The URI is caller-supplied text and is never reflected.
+        assert "sk-secret" not in json.dumps(data) and "sk-secret" not in err.message
+        # The repair is a real, callable surface.
+        repair = data["repair"]
+        assert repair == {
+            "next_step": "read_capabilities",
+            "tool": "tempest_get_capabilities",
+            "arguments": {},
+        }
+        r = await c.call_tool(repair["tool"], repair["arguments"])
+        assert not r.is_error
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_known_resource_still_reads(mode):
+    async with fastmcp.Client(mcp, mode=mode) as c:
+        contents = await c.read_resource("tempest://capabilities")
+    payload = json.loads(contents[0].text)
+    assert "resource_not_found" in payload["error_codes"]
+    assert "error.data" in payload["error_channel"]
+    assert "machine_code" in payload["error_channel"]
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_unexpected_resource_failure_is_sanitized_internal_error(mode):
+    from fastmcp.exceptions import MCPError
+
+    with patch.object(server_module, "_build_capabilities", side_effect=RuntimeError("s3cret")):
+        async with fastmcp.Client(mcp, mode=mode) as c:
+            with pytest.raises(MCPError) as excinfo:
+                await c.read_resource("tempest://capabilities")
+    err = excinfo.value.error
+    assert err.code == -32603
+    assert err.data["machine_code"] == "internal_error"
+    assert err.data["temporary"] is False and err.data["retry_after_ms"] is None
+    assert "s3cret" not in json.dumps(err.data) and "s3cret" not in err.message

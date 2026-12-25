@@ -53,6 +53,7 @@ from importlib.metadata import PackageNotFoundError, version
 from time import time as _now
 from typing import Annotated, Any, Generic, Literal, TypeVar
 
+import aiohttp
 from cachetools import TTLCache
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -60,6 +61,7 @@ from fastmcp.resources import Resource
 from fastmcp.tools.base import Tool, ToolResult
 from fastmcp.utilities.json_schema import dereference_refs
 from jsonschema import Draft202012Validator
+from mcp_types import Icon
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
 from pydantic import BaseModel, Field, ValidationError
 
@@ -82,6 +84,7 @@ from .rest import (
     api_get_observation,
     api_get_station_id,
     api_get_stations,
+    new_session,
 )
 
 logger = logging.getLogger(__name__)
@@ -128,6 +131,12 @@ _MCP_PROTOCOL: dict = {
     "authored_target": _AUTHORED_PROTOCOL_TARGET,
     "accepted_revisions": _ACCEPTED_PROTOCOL_REVISIONS,
     "extensions": [],
+    "advertised_capabilities": (
+        "server/discover and `initialize` advertise tools and resources only. "
+        "tools.listChanged, resources.listChanged and resources.subscribe are "
+        "false: the catalogs never change while the server runs. No prompts, "
+        "logging, completions, tasks, or extensions are advertised or used."
+    ),
     "negotiated_value_is_authoritative": (
         "The revision in force is the one negotiated for the connection: on "
         "sessionless revisions (2026-07-28 and later) the one agreed via "
@@ -188,7 +197,16 @@ async def _dispatch(work: Callable[[], Awaitable[ToolResult]]) -> ToolResult:
                 "rid=%s passing through pre-structured ToolError",
                 payload.get("request_id", rid),
             )
-            return ToolResult(content=te.args[0], structured_content=payload, is_error=True)
+            # Hold a pre-serialized payload to the envelope's presence rule
+            # too: retry_after_ms is always there, and null unless temporary.
+            if not payload.get("temporary"):
+                payload["retry_after_ms"] = None
+            payload.setdefault("retry_after_ms", None)
+            return ToolResult(
+                content=json.dumps(payload, separators=(",", ":")),
+                structured_content=payload,
+                is_error=True,
+            )
         logger.error("rid=%s caught unstructured ToolError: %r", rid, te.args)
         wfe = WeatherFlowError(
             code=ErrorCode.INTERNAL_ERROR,
@@ -300,18 +318,24 @@ def _promote_disk_hit(dc: DiskCache, key: str, model: Any, ts: float) -> None:
     _fetch_times[key] = ts
 
 
-def _fresh_station_hit(key: str) -> bool:
-    """True when the in-memory station entry is within the station bound.
+def _fresh_station_hit(key: str) -> tuple[Any, float] | None:
+    """The in-memory station entry and its fetch time, when it is within the
+    station bound; None otherwise.
 
     The memory cache's own TTL (WEATHERFLOW_CACHE_TTL) can exceed
     WEATHERFLOW_DISK_CACHE_TTL, and a disk hit promoted near its expiry would
     otherwise live a further memory TTL — either way station data could be
     served older than advertised. Age is measured from the upstream fetch.
+
+    Each cache is read exactly once: an entry can expire between any two
+    reads, so the caller works from the snapshot returned here and never
+    indexes the cache again.
     """
-    if key not in cache:
-        return False
+    model = cache.get(key)
     ts = _fetch_times.get(key)
-    return ts is not None and _now() - ts <= _station_ttl()
+    if model is None or ts is None or _now() - ts > _station_ttl():
+        return None
+    return model, ts
 
 
 _DEFAULT_FORECAST_HOURS = 6
@@ -354,8 +378,15 @@ def _get_disk_cache() -> DiskCache | None:
 
 
 @asynccontextmanager
-async def lifespan(server: FastMCP) -> AsyncGenerator[None]:
-    """Validate configuration on startup and pre-warm caches."""
+async def lifespan(server: FastMCP) -> AsyncGenerator[dict[str, Any]]:
+    """Validate configuration on startup, pre-warm caches, and own the HTTP
+    session the tools share.
+
+    The session lives in this server's lifespan state (not a module global),
+    so it belongs to the event loop that serves the requests and is closed
+    when the server stops. Sharing it lets back-to-back calls (stations, then
+    an observation) reuse one connection.
+    """
     token = os.getenv("WEATHERFLOW_API_TOKEN")
     if not token:
         logger.warning(
@@ -373,7 +404,19 @@ async def lifespan(server: FastMCP) -> AsyncGenerator[None]:
                     "Pre-warmed stations cache from disk (%d stations)",
                     len(model.stations),
                 )
-    yield
+    async with new_session() as session:
+        yield {_HTTP_SESSION_KEY: session}
+
+
+_HTTP_SESSION_KEY = "http_session"
+
+
+def _http_session(ctx: Context | None) -> aiohttp.ClientSession | None:
+    """This server's shared HTTP session, or None outside a running lifespan
+    (a direct call, a unit test); the REST layer then opens its own."""
+    state = getattr(ctx, "lifespan_context", None)
+    session = state.get(_HTTP_SESSION_KEY) if isinstance(state, dict) else None
+    return session if isinstance(session, aiohttp.ClientSession) else None
 
 
 _INSTRUCTIONS = """\
@@ -388,7 +431,7 @@ DO NOT USE for:
   use a public weather API
 - Air quality, pollen, smoke index; severe-weather alerts, radar,
   watches/warnings — not provided
-- Historical analysis beyond what the live API returns (no archive)
+- Historical analysis: the live API keeps no archive
 
 REQUIRED:
 - Never guess a station_id. Without one, call tempest_get_stations first;
@@ -399,21 +442,22 @@ REQUIRED:
 - Prefer RFC3339 `*_at` fields over epoch seconds. A reading's age is
   `observed_at`, not `retrieved_at`; `observation_available: false` means
   no current reading.
-- On an error, branch on `code`. Call `repair`'s `tool` with its `arguments`
-  (check details.repair_changes for clamped values). If details.allowed is
-  present, pick a value from it; otherwise follow `hint`. `temporary: true`: retry after
-  `retry_after_ms` (null: back off). If a refreshed station list still has a
-  rejected station_id, stop and tell the user.
-- Weather is cached up to WEATHERFLOW_CACHE_TTL (default 300s), station data
-  up to WEATHERFLOW_DISK_CACHE_TTL (24h); refresh=true (any data tool)
-  bypasses it.
+- On an error, branch on `code` (`machine_code` on a failed resource read).
+  Call `repair`'s `tool` with its `arguments` (check details.repair_changes
+  for clamped values); with no repair, pick from details.allowed or follow
+  `hint`. `temporary: true`: retry after `retry_after_ms` (null: back off).
+  If a refreshed station list still has a rejected station_id, stop and tell
+  the user.
+- Pass refresh=true when the user needs data newer than the cache: weather
+  is up to WEATHERFLOW_CACHE_TTL old (300s), station data up to
+  WEATHERFLOW_DISK_CACHE_TTL (24h).
 
 TOOL SELECTION:
 - "List my stations / what can they measure" -> tempest_get_stations
-- "Station hardware / sensor environment"    -> tempest_get_station_details
-- "Current conditions / right now"           -> tempest_get_observation(station_id)
-- "Forecast / later / tomorrow / this week"  -> tempest_get_forecast(station_id)
-- "What can this server do"                  -> tempest_get_capabilities
+- "Station hardware / sensor environment" -> tempest_get_station_details
+- "Current conditions / right now" -> tempest_get_observation(station_id)
+- "Forecast / later / tomorrow / this week" -> tempest_get_forecast(station_id)
+- "What can this server do" -> tempest_get_capabilities
 
 USE THIS SERVER when the user asks about:
 - Current conditions on their station ("is it raining", "how warm is it",
@@ -435,63 +479,37 @@ NOTES:
   adds field density (null fields, station coordinates) and never changes how
   many entries come back. `truncated` (with `truncation_hint`) flags an
   upstream shortfall against the requested or default count.
-- tempest_get_observation's summary has sea_level_pressure; station_pressure
-  and barometric_pressure need detailed=True.
 
-AMBIENT STATE (affects freshness and cache repair):
-- WEATHERFLOW_CACHE_TTL (default 300s) and WEATHERFLOW_CACHE_SIZE
-  (default 100): in-memory cache used by every tool that fetches upstream
-  (tempest_get_capabilities is static and uses no cache). TTL 0 disables it.
-- WEATHERFLOW_DISK_CACHE_TTL (default 86400s): disk cache for
-  tempest_get_stations and tempest_get_station_details only. Survives
-  restarts; per-token subdirectory (hash-keyed for account isolation) under
-  platformdirs.user_cache_dir("mcp-server-tempest"). Best-effort: skipped
-  if that directory is unavailable.
-- refresh=true bypasses the cache: memory for observation/forecast, memory
-  and disk for tempest_get_stations / tempest_get_station_details.
-- tools/list, resources/list, resources/templates/list and resources/read
-  results carry a public cache hint (ttlMs={list_ttl_ms}) on 2026-07-28 and
-  later. Tool-call results are never cacheable.
+AMBIENT STATE: a memory cache (WEATHERFLOW_CACHE_TTL, WEATHERFLOW_CACHE_SIZE)
+and, for the station tools, a disk cache (WEATHERFLOW_DISK_CACHE_TTL) under
+platformdirs.user_cache_dir("mcp-server-tempest").
 
-TYPICAL WORKFLOW:
-1. tempest_get_stations (skip if you already hold a station_id).
-2. tempest_get_observation(station_id) or tempest_get_forecast(station_id).
+SETUP (required): WEATHERFLOW_API_TOKEN — get one at
+https://tempestwx.com/settings/tokens.
 
-SETUP (required):
-- WEATHERFLOW_API_TOKEN — get one at https://tempestwx.com/settings/tokens.
+TRANSPORT: stdio.
 
-SERVER SURFACE: mcp-server-tempest@{version}. Read tempest://capabilities (or
-call tempest_get_capabilities if your client does not expose MCP resources)
-for the structured surface summary (scope, tools, error codes, fingerprint).
-Each tool result also carries the fingerprint in
-_meta["net.bconnelly.tempest/fetch"], beside fingerprint_contract_version and
-the cache source. Some clients do not show _meta to the model; read
-`retrieved_at` for data age and the capabilities for the fingerprint.
-The fingerprint hashes the complete wire record of every tool and resource —
-descriptions included — plus error codes, instructions, the protocol
-contract, and the capability contract, so any change an agent could plan
-against moves it.
-
-TRANSPORT: stdio. The packaged entry point `mcp-server-tempest` (e.g. via
-`uvx`) speaks MCP over stdio.
-
-PROTOCOL: authored and tested against MCP {protocol_target}; the server also
-accepts {accepted_revisions}. The revision in force is the one negotiated for
-your connection — via server/discover on sessionless revisions (2026-07-28 and
-later), or InitializeResult.protocolVersion on handshake-era revisions — and
-that value, not this line, is authoritative.
+SERVER SURFACE: mcp-server-tempest@{version}. tempest://capabilities (or
+tempest_get_capabilities) holds the full contract: error envelope, caching,
+protocol revisions, and the surface fingerprint.
 END OF TEMPEST INSTRUCTIONS
-""".format(
-    version=_PKG_VERSION,
-    protocol_target=_AUTHORED_PROTOCOL_TARGET,
-    accepted_revisions=", ".join(_ACCEPTED_PROTOCOL_REVISIONS),
-    list_ttl_ms=_LIST_CACHE_TTL_SECONDS * 1000,
-)
+""".format(version=_PKG_VERSION)
+
+# Display metadata for human-facing client pickers. The icon is served from
+# the repository because the 282 KB file is not shipped in the wheel.
+_REPOSITORY_URL = "https://github.com/briandconnelly/mcp-server-tempest"
+_ICON_URL = "https://raw.githubusercontent.com/briandconnelly/mcp-server-tempest/main/icon.png"
 
 # Create the MCP server
 mcp = FastMCP(
     name="WeatherFlow Tempest",
     version=_PKG_VERSION,
+    description=(
+        "Read-only access to the user's own WeatherFlow Tempest weather "
+        "station(s): current conditions, forecast, and station details."
+    ),
+    website_url=_REPOSITORY_URL,
+    icons=[Icon(src=_ICON_URL, mime_type="image/png")],
     instructions=_INSTRUCTIONS,
     lifespan=lifespan,
     on_duplicate="error",
@@ -601,6 +619,70 @@ def _strip_examples(obj: Any) -> None:
             _strip_examples(item)
 
 
+_SCALAR_TYPES = frozenset({"string", "integer", "number", "boolean"})
+# Keywords that may sit beside a scalar `type` when it is widened to include
+# null. Each is an annotation or constrains only numbers or strings, so it
+# ignores null. Anything else (enum, const, not, allOf, $ref, ...) could
+# reject null once hoisted, so a branch carrying one is left as a union.
+_NULL_SAFE_KEYWORDS = frozenset(
+    {
+        "type",
+        "title",
+        "description",
+        "format",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minLength",
+        "maxLength",
+        "pattern",
+    }
+)
+
+
+def _compact_nullables(obj: Any) -> None:
+    """Rewrite Pydantic's nullable-scalar form into JSON Schema's native one.
+
+    Pydantic publishes `T | None = None` as
+    ``{"anyOf": [{"type": T, ...}, {"type": "null"}], "default": null}``.
+    For a plain scalar that is exactly ``{"type": [T, "null"], ...}``, provided
+    every keyword on the branch is in ``_NULL_SAFE_KEYWORDS``. The flat form
+    is smaller on every ``tools/list`` and avoids a union where none is
+    needed. Any other branch is left alone: a ``$ref``, an object or array, or
+    one with a keyword that could reject null once hoisted (``enum``,
+    ``const``, ``not``, ...).
+
+    ``"default": null`` is dropped wherever it appears. It is an annotation
+    with no validation effect, and on an output schema it says nothing a
+    consumer can act on.
+    """
+    if isinstance(obj, dict):
+        if obj.get("default", ...) is None:
+            del obj["default"]
+        branches = obj.get("anyOf")
+        if isinstance(branches, list) and len(branches) == 2:
+            nulls = [b for b in branches if b == {"type": "null"}]
+            others = [b for b in branches if b != {"type": "null"}]
+            if len(nulls) == 1 and len(others) == 1:
+                branch = others[0]
+                if (
+                    isinstance(branch, dict)
+                    and branch.get("type") in _SCALAR_TYPES
+                    and branch.keys() <= _NULL_SAFE_KEYWORDS
+                    and not branch.keys() & obj.keys()
+                ):
+                    del obj["anyOf"]
+                    obj.update(branch)
+                    obj["type"] = [branch["type"], "null"]
+        for value in obj.values():
+            _compact_nullables(value)
+    elif isinstance(obj, list):
+        for item in obj:
+            _compact_nullables(item)
+
+
 def _refs_in(obj: Any) -> set[str]:
     """Every ``#/$defs/<name>`` target referenced anywhere under ``obj``.
 
@@ -706,6 +788,7 @@ def _relaxed_schema(
     _prune_unreferenced_defs(schema)
     _strip_titles(schema)
     _strip_examples(schema)
+    _compact_nullables(schema)
     _lock_additional_properties(schema)
 
     # Stamp the dialect at generation time (not only via the on_list_tools
@@ -816,13 +899,21 @@ def _observation_schema() -> dict:
     )
     obs = schema["$defs"]["WeatherObservation"]
     for name, prop in obs["properties"].items():
-        if name in _OBSERVATION_DETAILED_NULLS or "anyOf" not in prop:
+        if name in _OBSERVATION_DETAILED_NULLS:
             continue
-        variants = [v for v in prop["anyOf"] if v.get("type") != "null"]
-        if len(variants) == 1:
-            del prop["anyOf"]
-            prop.pop("default", None)
-            prop.update(variants[0])
+        # A nullable scalar (already flattened by _compact_nullables) ...
+        kinds = prop.get("type")
+        if isinstance(kinds, list):
+            non_null = [k for k in kinds if k != "null"]
+            if len(non_null) == 1:
+                prop["type"] = non_null[0]
+            continue
+        # ... or a nullable enum, which stays a union.
+        if "anyOf" in prop:
+            variants = [v for v in prop["anyOf"] if v.get("type") != "null"]
+            if len(variants) == 1:
+                del prop["anyOf"]
+                prop.update(variants[0])
     return schema
 
 
@@ -920,34 +1011,44 @@ _CAPABILITY_CONTRACT: dict = {
         },
     ],
     "error_channel": (
-        "Errors arrive as an isError tool result. The JSON envelope — {code, "
-        "message, temporary, request_id} plus optional hint, field, value, "
-        "repair, retry_after_ms, details — is in `structuredContent`, with an "
-        "identical compact-JSON copy in `content[0].text` for clients that "
-        "only read text content. Branch on `code` (see error_codes), not "
-        "`message`; treat an unrecognized `code` as a generic failure (codes "
-        "are added additively). `repair`, when present, is one callable next "
-        "step {next_step, tool, arguments}: call `tool` with `arguments` "
-        "exactly, after checking details.repair_changes, which lists every value "
-        "the repair clamped ({argument, repair_value, requested}). When an "
+        "One envelope, two carriers. A failed tool call is an isError tool "
+        "result with the envelope in `structuredContent` and an identical "
+        "compact-JSON copy in `content[0].text` for clients that only read "
+        "text content. A failed resources/read is a JSON-RPC error with the "
+        "same envelope in `error.data`, where `code` and `message` are "
+        "spelled `machine_code` and `human_message` (so nothing sits beside "
+        "JSON-RPC's numeric error.code under the same name); every other "
+        "field is identical. The envelope is {code, message, temporary, "
+        "retry_after_ms, request_id} plus optional hint, field, value, "
+        "repair, details. Branch on `code` / `machine_code` (see "
+        "error_codes), not the message or the numeric JSON-RPC code; treat "
+        "an unrecognized code as a generic failure (codes are added "
+        "additively). `retry_after_ms` is always present: a non-negative "
+        "integer when `temporary` is true and the delay is known, else null "
+        "(retry with backoff when temporary; always null when `temporary` is "
+        "false). `repair`, when present, is one callable next step "
+        "{next_step, tool, arguments}: call `tool` with `arguments` exactly, "
+        "after checking details.repair_changes, which lists every value the "
+        "repair clamped ({argument, repair_value, requested}). When an "
         "argument's value cannot be corrected without changing its meaning "
-        "(e.g. a non-boolean refresh), there is no `repair`; details.allowed "
-        "gives that argument's published {type, minimum, maximum}. A call to an "
-        "unregistered tool name returns code unknown_tool. `field` always names "
-        "a published input parameter; an unknown "
-        "argument is reported as details.unknown_argument (the first one), and "
-        "several as details.unknown_arguments (all, in order); a name not shaped "
-        'like a parameter (lowercase snake_case) is reported as "[redacted]". '
-        "`value` echoes only "
-        "numeric/boolean inputs; string inputs and unknown arguments' values are "
-        "never reflected, since they may be misplaced secrets. Optional fields are "
-        "omitted when absent. `retry_after_ms` is always present when "
-        "`temporary` is true — a non-negative integer when the delay is known, "
-        "else null (retry with backoff); it is omitted when `temporary` is "
-        "false, unless a caller explicitly sets one (no error path does today)."
+        "(e.g. a non-boolean refresh, a non-integer hours), there is no "
+        "`repair`; details.allowed gives that argument's published {type, "
+        "minimum, maximum}. A call to an unregistered tool name returns code "
+        "unknown_tool; a read of an unknown resource URI returns "
+        "machine_code resource_not_found (JSON-RPC -32602) with `field` "
+        '"uri" and a repair to tempest_get_capabilities. `field`, `value` '
+        "and `hint` sit at the top level of the envelope, not inside "
+        "`details`. `field` always names a published input parameter (or "
+        "`uri` for a resource read); an unknown argument is reported as "
+        "details.unknown_argument (the first one), and several as "
+        "details.unknown_arguments (all, in order); a name not shaped like a "
+        'parameter (lowercase snake_case) is reported as "[redacted]". '
+        "`value` echoes only numeric/boolean inputs; string inputs, unknown "
+        "arguments' values and resource URIs are never reflected, since they "
+        "may be misplaced secrets. Optional fields are omitted when absent."
     ),
     "fingerprint_covers": (
-        "Everything an agent can plan against: version, the complete wire "
+        "The authored surface an agent plans against: version, the complete wire "
         "record of every tool (name, title, description, input schema, output "
         "schema, annotations, _meta) exactly as tools/list returns it, the "
         "complete record of every resource as resources/list returns it, error "
@@ -956,7 +1057,9 @@ _CAPABILITY_CONTRACT: dict = {
         "fields the MCP types gain later are covered automatically. Read "
         "fingerprint_contract_version alongside the fingerprint: it identifies "
         "WHAT is hashed, so a change to it means the surface is measured "
-        "differently, not that the surface itself changed."
+        "differently, not that the surface itself changed. Not hashed: the "
+        "capability advertisement in server/discover / initialize and the "
+        "server's display metadata (description, website, icon)."
     ),
     "protocol": _MCP_PROTOCOL,
     "latency": (
@@ -985,7 +1088,12 @@ _CAPABILITY_CONTRACT: dict = {
         "every tool that fetches upstream (stations, station_details, "
         "observation, forecast); stations and station_details additionally "
         "use a best-effort disk cache (WEATHERFLOW_DISK_CACHE_TTL, default "
-        "86400s), skipped if its directory is unavailable. Each fetching tool's "
+        "86400s), skipped if its directory is unavailable. The memory cache "
+        "holds up to WEATHERFLOW_CACHE_SIZE entries (default 100). The disk "
+        "cache survives restarts and lives in a per-token subdirectory "
+        "(hash-keyed, so accounts never share entries) under "
+        'platformdirs.user_cache_dir("mcp-server-tempest"). '
+        "Each fetching tool's "
         'result carries cache provenance under _meta["net.bconnelly.tempest/'
         'fetch"]: {cache, fingerprint, fingerprint_contract_version, '
         "ts_retrieved}; ts_retrieved is included when the fetch time is known "
@@ -1377,22 +1485,25 @@ async def _get_stations_data(
     """Shared logic for getting stations data."""
     token = _get_api_token()
 
-    if use_cache and _fresh_station_hit("stations") and _valid_stations_hit(cache["stations"]):
+    hit = _fresh_station_hit("stations") if use_cache else None
+    if hit is not None and _valid_stations_hit(hit[0]):
         logger.debug("Using cached station data")
-        return Fetched(cache["stations"], "memory", _fetch_times.get("stations"))
+        return Fetched(hit[0], "memory", hit[1])
 
     dc = _get_disk_cache()
     if use_cache and dc:
-        hit = dc.get_with_age("stations", StationsResponse)
-        if hit is not None and _valid_stations_hit(hit[0]):
-            model, ts = hit
+        disk_hit = dc.get_with_age("stations", StationsResponse)
+        if disk_hit is not None and _valid_stations_hit(disk_hit[0]):
+            model, ts = disk_hit
             logger.debug("Using disk-cached station data")
             _promote_disk_hit(dc, "stations", model, ts)
             return Fetched(model, "disk", ts)
 
     await _notify_progress(ctx, progress=0, total=1)
     logger.debug("Getting available stations via the Tempest API")
-    model = _parse_upstream(StationsResponse, await api_get_stations(token), "stations")
+    model = _parse_upstream(
+        StationsResponse, await api_get_stations(token, session=_http_session(ctx)), "stations"
+    )
     ts = _now()
     cache["stations"] = model
     _fetch_times["stations"] = ts
@@ -1413,22 +1524,27 @@ async def _get_station_details_data(
     cache_id = f"station_id_{station_id}"
 
     # A cached entry for another station (cached before #159) is a miss.
-    if use_cache and _fresh_station_hit(cache_id) and cache[cache_id].station_id == station_id:
+    hit = _fresh_station_hit(cache_id) if use_cache else None
+    if hit is not None and hit[0].station_id == station_id:
         logger.debug("Using cached station data for station %s", station_id)
-        return Fetched(cache[cache_id], "memory", _fetch_times.get(cache_id))
+        return Fetched(hit[0], "memory", hit[1])
 
     dc = _get_disk_cache()
     if use_cache and dc:
-        hit = dc.get_with_age(cache_id, StationResponse)
-        if hit is not None and hit[0].station_id == station_id:
-            model, ts = hit
+        disk_hit = dc.get_with_age(cache_id, StationResponse)
+        if disk_hit is not None and disk_hit[0].station_id == station_id:
+            model, ts = disk_hit
             logger.debug("Using disk-cached station data for station %s", station_id)
             _promote_disk_hit(dc, cache_id, model, ts)
             return Fetched(model, "disk", ts)
 
     await _notify_progress(ctx, progress=0, total=1)
     logger.debug("Getting station ID data for station %s via the Tempest API", station_id)
-    model = _parse_upstream(StationResponse, await api_get_station_id(station_id, token), "station")
+    model = _parse_upstream(
+        StationResponse,
+        await api_get_station_id(station_id, token, session=_http_session(ctx)),
+        "station",
+    )
     ts = _now()
     cache[cache_id] = model
     _fetch_times[cache_id] = ts
@@ -1445,13 +1561,15 @@ async def _get_forecast_data(
     token = _get_api_token()
 
     cache_id = f"forecast_{station_id}"
-    if use_cache and cache_id in cache:
+    # One read: an entry can expire between a membership test and an index.
+    cached = cache.get(cache_id) if use_cache else None
+    if cached is not None:
         logger.debug("Using cached forecast data for station %s", station_id)
-        return Fetched(cache[cache_id], "memory", _fetch_times.get(cache_id))
+        return Fetched(cached, "memory", _fetch_times.get(cache_id))
 
     await _notify_progress(ctx, progress=0, total=1)
     logger.debug("Getting forecast for station %s via the Tempest API", station_id)
-    result = await api_get_forecast(station_id, token)
+    result = await api_get_forecast(station_id, token, session=_http_session(ctx))
     model = _parse_upstream(ForecastResponse, {**result, "station_id": station_id}, "forecast")
     ts = _now()
     cache[cache_id] = model
@@ -1467,13 +1585,16 @@ async def _get_observation_data(
     token = _get_api_token()
 
     cache_id = f"observation_{station_id}"
-    if use_cache and cache_id in cache:
+    cached = cache.get(cache_id) if use_cache else None
+    if cached is not None:
         logger.debug("Using cached observation data for station %s", station_id)
-        return Fetched(cache[cache_id], "memory", _fetch_times.get(cache_id))
+        return Fetched(cached, "memory", _fetch_times.get(cache_id))
 
     await _notify_progress(ctx, progress=0, total=1)
     logger.debug("Getting observations for station %s via the Tempest API", station_id)
-    raw = _strip_observation_units(await api_get_observation(station_id, token))
+    raw = _strip_observation_units(
+        await api_get_observation(station_id, token, session=_http_session(ctx))
+    )
     model = _parse_upstream(ObservationResponse, raw, "observation")
     ts = _now()
     cache[cache_id] = model
@@ -1522,13 +1643,10 @@ async def get_stations(
     tempest_get_station_details(station_id) if you need each sensor's
     indoor/outdoor environment.
 
-    Errors:
-    - auth_missing/auth_invalid/auth_forbidden — token not set, rejected,
-      or lacking access; see the error's hint
-    - rate_limited, upstream_unavailable (temporary; retry, honoring
-      retry_after_ms when present)
-    - Catalog: tempest_get_capabilities / tempest://capabilities
-      (error_codes, error_channel); follow `repair` when present
+    Errors: auth_missing / auth_invalid / auth_forbidden (see `hint`);
+    rate_limited / upstream_unavailable (temporary: retry after
+    retry_after_ms). Full catalog: tempest_get_capabilities or
+    tempest://capabilities (error_codes, error_channel).
 
     Scope: the user's own WeatherFlow Tempest station(s) only — not a global
     or arbitrary-location weather service.
@@ -1579,14 +1697,11 @@ async def get_station_details(
     tempest_get_stations entry; skip it if you already have that and don't
     need capabilities.
 
-    Errors:
-    - station_not_found — follow `repair` (stations, refresh=true)
-    - auth_missing/auth_invalid/auth_forbidden — token not set, rejected,
-      or lacking access; see the error's hint
-    - rate_limited, upstream_unavailable (temporary; retry, honoring
-      retry_after_ms when present)
-    - Catalog: tempest_get_capabilities / tempest://capabilities
-      (error_codes, error_channel); follow `repair` when present
+    Errors: station_not_found (follow `repair`); auth_missing / auth_invalid /
+    auth_forbidden (see `hint`); rate_limited / upstream_unavailable
+    (temporary: retry after retry_after_ms). Full catalog:
+    tempest_get_capabilities or tempest://capabilities (error_codes,
+    error_channel).
 
     Scope: the user's own WeatherFlow Tempest station(s) only — not a global
     or arbitrary-location weather service.
@@ -1621,10 +1736,11 @@ async def get_forecast(
             description=(
                 "Number of hourly forecasts to return; 0 omits the hourly series. "
                 "Omit for the default depth of 6. Independent of `detailed`, which "
-                "changes field density only."
+                "changes field density only. Must be a JSON integer."
             ),
             ge=0,
             le=48,
+            strict=True,
         ),
     ] = None,
     days: Annotated[
@@ -1634,10 +1750,11 @@ async def get_forecast(
             description=(
                 "Number of daily forecasts to return; 0 omits the daily series. "
                 "Omit for the default depth of 2. Independent of `detailed`, which "
-                "changes field density only."
+                "changes field density only. Must be a JSON integer."
             ),
             ge=0,
             le=10,
+            strict=True,
         ),
     ] = None,
     detailed: Annotated[
@@ -1688,15 +1805,15 @@ async def get_forecast(
     `units` for the units of these values (WeatherFlow returns metric by
     default). This result has no `station_units`: to present in the owner's
     preferred units, read `station_units` from tempest_get_observation.
+    A current-conditions reading WeatherFlow did not report is omitted (null
+    with detailed=True), never 0, so a present 0 is a measured zero.
+    `precip_type` is WeatherFlow's own string, passed through unchanged.
 
-    Errors:
-    - station_not_found — follow `repair` (stations, refresh=true)
-    - auth_missing/auth_invalid/auth_forbidden — token not set, rejected,
-      or lacking access; see the error's hint
-    - rate_limited, upstream_unavailable (temporary; retry, honoring
-      retry_after_ms when present)
-    - Catalog: tempest_get_capabilities / tempest://capabilities
-      (error_codes, error_channel); follow `repair` when present
+    Errors: station_not_found (follow `repair`); auth_missing / auth_invalid /
+    auth_forbidden (see `hint`); rate_limited / upstream_unavailable
+    (temporary: retry after retry_after_ms). Full catalog:
+    tempest_get_capabilities or tempest://capabilities (error_codes,
+    error_channel).
 
     Scope: the user's own WeatherFlow Tempest station(s) only — not a global
     or arbitrary-location weather service.
@@ -1829,15 +1946,15 @@ async def get_observation(
 
     Don't use for: future weather (-> tempest_get_forecast).
 
-    Pass detailed=True only when the answer needs a secondary metric the
-    summary omits — heat index, wind chill, wet bulb, WBGT, delta-T (e.g.
-    spray safety), or air density — whether or not the user names it. The
-    default summary is what most answers need.
+    Pass detailed=True only when the answer needs a field the summary omits,
+    whether or not the user names it: for example heat index, wind chill, wet
+    bulb, WBGT, delta-T (spray safety), air density, brightness,
+    `station_pressure` / `barometric_pressure`, final or per-minute
+    precipitation totals, or station coordinates. The summary already
+    carries `sea_level_pressure` and `pressure_trend`, and is what most
+    answers need.
 
     Workflow: requires station_id from tempest_get_stations.
-
-    Pressure: the summary carries `sea_level_pressure` and `pressure_trend`;
-    `station_pressure` and `barometric_pressure` need detailed=True.
 
     Output: current observations, including `wind_direction_cardinal`.
     `observation_available` is false (and `obs` empty) when the station has
@@ -1851,14 +1968,11 @@ async def get_observation(
     `station_units` is the owner's display preference, not the units of the
     values; convert to it when presenting to the user.
 
-    Errors:
-    - station_not_found — follow `repair` (stations, refresh=true)
-    - auth_missing/auth_invalid/auth_forbidden — token not set, rejected,
-      or lacking access; see the error's hint
-    - rate_limited, upstream_unavailable (temporary; retry, honoring
-      retry_after_ms when present)
-    - Catalog: tempest_get_capabilities / tempest://capabilities
-      (error_codes, error_channel); follow `repair` when present
+    Errors: station_not_found (follow `repair`); auth_missing / auth_invalid /
+    auth_forbidden (see `hint`); rate_limited / upstream_unavailable
+    (temporary: retry after retry_after_ms). Full catalog:
+    tempest_get_capabilities or tempest://capabilities (error_codes,
+    error_channel).
 
     Scope: the user's own WeatherFlow Tempest station(s) only — not a global
     or arbitrary-location weather service.
