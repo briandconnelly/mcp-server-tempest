@@ -440,10 +440,12 @@ class TestForecastKeepsUpstreamValues:
         assert result["forecast"]["hourly"][0]["precip_probability"] == 12
         # A measurement that can be fractional keeps its fraction.
         payload["forecast"]["hourly"][0]["uv"] = 3.7
+        payload["current_conditions"]["uv"] = 2.4
         server_module.cache.clear()
         upstream.set_json("better_forecast", payload)
         result = await _call("tempest_get_forecast", self.FORECAST)
         assert result["forecast"]["hourly"][0]["uv"] == 3.7
+        assert result["current_conditions"]["uv"] == 2.4
 
     @pytest.mark.parametrize(
         "mutate",

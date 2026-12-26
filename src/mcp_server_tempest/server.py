@@ -498,7 +498,12 @@ END OF TEMPEST INSTRUCTIONS
 # Display metadata for human-facing client pickers. The icon is served from
 # the repository because the 282 KB file is not shipped in the wheel.
 _REPOSITORY_URL = "https://github.com/briandconnelly/mcp-server-tempest"
-_ICON_URL = "https://raw.githubusercontent.com/briandconnelly/mcp-server-tempest/main/icon.png"
+# Pinned to the commit that added icon.png, not a branch, so an installed
+# release keeps its icon if the file later moves or changes on main.
+_ICON_URL = (
+    "https://raw.githubusercontent.com/briandconnelly/mcp-server-tempest/"
+    "1787fdd5c128c803c8be796b80a326dc5ce26559/icon.png"
+)
 
 # Create the MCP server
 mcp = FastMCP(
@@ -1032,8 +1037,9 @@ _CAPABILITY_CONTRACT: dict = {
         "repair clamped ({argument, repair_value, requested}). When an "
         "argument's value cannot be corrected without changing its meaning "
         "(e.g. a non-boolean refresh, a non-integer hours), there is no "
-        "`repair`; details.allowed gives that argument's published {type, "
-        "minimum, maximum}. A call to an unregistered tool name returns code "
+        "`repair` and no details.repair_changes; details.allowed gives the "
+        "published {type, minimum, maximum} of every rejected argument. A "
+        "call to an unregistered tool name returns code "
         "unknown_tool; a read of an unknown resource URI returns "
         "machine_code resource_not_found (JSON-RPC -32602) with `field` "
         '"uri" and a repair to tempest_get_capabilities. `field`, `value` '
@@ -1645,8 +1651,8 @@ async def get_stations(
 
     Errors: auth_missing / auth_invalid / auth_forbidden (see `hint`);
     rate_limited / upstream_unavailable (temporary: retry after
-    retry_after_ms). Full catalog: tempest_get_capabilities or
-    tempest://capabilities (error_codes, error_channel).
+    retry_after_ms; null: back off). Full catalog: tempest_get_capabilities
+    or tempest://capabilities (error_codes, error_channel).
 
     Scope: the user's own WeatherFlow Tempest station(s) only — not a global
     or arbitrary-location weather service.
@@ -1699,7 +1705,7 @@ async def get_station_details(
 
     Errors: station_not_found (follow `repair`); auth_missing / auth_invalid /
     auth_forbidden (see `hint`); rate_limited / upstream_unavailable
-    (temporary: retry after retry_after_ms). Full catalog:
+    (temporary: retry after retry_after_ms; null: back off). Full catalog:
     tempest_get_capabilities or tempest://capabilities (error_codes,
     error_channel).
 
@@ -1811,7 +1817,7 @@ async def get_forecast(
 
     Errors: station_not_found (follow `repair`); auth_missing / auth_invalid /
     auth_forbidden (see `hint`); rate_limited / upstream_unavailable
-    (temporary: retry after retry_after_ms). Full catalog:
+    (temporary: retry after retry_after_ms; null: back off). Full catalog:
     tempest_get_capabilities or tempest://capabilities (error_codes,
     error_channel).
 
@@ -1970,7 +1976,7 @@ async def get_observation(
 
     Errors: station_not_found (follow `repair`); auth_missing / auth_invalid /
     auth_forbidden (see `hint`); rate_limited / upstream_unavailable
-    (temporary: retry after retry_after_ms). Full catalog:
+    (temporary: retry after retry_after_ms; null: back off). Full catalog:
     tempest_get_capabilities or tempest://capabilities (error_codes,
     error_channel).
 

@@ -402,6 +402,25 @@ def test_typed_value_is_strict_for_integers_and_lax_for_booleans():
         assert _typed_value(integer, not_an_int) is None
     assert _typed_value({"type": "boolean"}, "true") is True
 
+    # The compact nullable form (a `type` list) has no single scalar type to
+    # normalise to; it yields no value instead of raising on the unhashable list.
+    assert _typed_value({"type": ["integer", "null"]}, 5) is None
+
+
+async def test_mixed_clampable_and_unrepairable_errors_give_bounds_for_both():
+    # hours is out of range (clampable alone) and days is the wrong type
+    # (never repairable), so there is no repair. With no repair there must be
+    # no repair_changes describing one, and the agent needs the published
+    # bounds for BOTH arguments, including the one `field` names.
+    payload, _ = await _call("tempest_get_forecast", {"station_id": 1, "hours": 100, "days": "3"})
+    assert "repair" not in payload
+    assert payload["details"]["error_count"] == 2
+    assert "repair_changes" not in payload["details"]
+    assert payload["details"]["allowed"] == {
+        "hours": {"type": "integer", "minimum": 0, "maximum": 48},
+        "days": {"type": "integer", "minimum": 0, "maximum": 10},
+    }
+
 
 # -- review-neon F6: retry_after_ms is always present -------------------------
 

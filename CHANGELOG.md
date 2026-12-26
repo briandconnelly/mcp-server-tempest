@@ -51,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `current_conditions.precip_accum_local_day` and
     `precip_accum_local_yesterday` keep their fractions (1.9 was reported
     as 1).
+  - `current_conditions.uv` is a float and keeps its fraction, like the
+    hourly forecast's and the observation's `uv` (it was an integer).
   - Lightning counts and distance WeatherFlow did not report are omitted
     (null with `detailed=true`) instead of `0`, so a present `0` is a
     measured zero.
@@ -72,13 +74,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MCP Apps UI extension are no longer advertised, and `tools.listChanged`,
   `resources.listChanged` and `resources.subscribe` are `false`; FastMCP
   advertised all of them by default although this server uses none. The
+  advertisement is built from an allowlist (tools and resources), so a
+  capability or extension a later FastMCP adds is not advertised either. The
   capability summary's `protocol.advertised_capabilities` states this.
 - Instructions are shorter (about 3,800 characters, from 5,800) so the whole
   text fits Claude Code's 4,096-character default. The cache directory and
   size, the list cache hint, and the protocol paragraph moved to the
   capability summary; the caching rule is now a directive about when to pass
   `refresh=true`.
-- `tools/list` is about 1.2 KB smaller: nullable scalar fields in output
+- `tools/list` is about 1.1 KB smaller: nullable scalar fields in output
   schemas use `{"type": [T, "null"]}` instead of an `anyOf` union,
   `default: null` annotations are dropped, and each tool's error list is
   compressed.
@@ -94,8 +98,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `invalid_argument` repairs no longer silently drop an
   unusable optional value (which applied its default — e.g. a bad `refresh`
   became `refresh=false`). Such errors carry no `repair`; `details.allowed`
-  gives the argument's published type and bounds. Clamped values are
-  disclosed in `details.repair_changes`.
+  gives the published type and bounds of every rejected argument, including
+  an out-of-range one that would otherwise have been clamped. Clamped values
+  are disclosed in `details.repair_changes`, which is present only alongside
+  a `repair`.
 - **Breaking:** `station_id` is validated strictly: `true`, `"1"` and `1.0`
   are rejected instead of being coerced.
 - **Breaking:** forecast `truncated` now also flags an upstream shortfall

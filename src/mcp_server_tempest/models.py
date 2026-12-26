@@ -356,7 +356,7 @@ class CurrentConditions(BaseModel):
     wind_gust: float = Field(ge=0)
     wind_direction: float = Field(ge=0, le=360, description="Wind direction in degrees")
     wind_direction_cardinal: str
-    uv: int = Field(ge=0)
+    uv: float = Field(ge=0)
     time: int = Field(description="Unix timestamp of observation")
     # Additional measurements
     solar_radiation: float | None = None
@@ -378,7 +378,6 @@ class CurrentConditions(BaseModel):
 
     @field_validator(
         "relative_humidity",
-        "uv",
         "time",
         "lightning_strike_last_epoch",
         "lightning_strike_last_distance",

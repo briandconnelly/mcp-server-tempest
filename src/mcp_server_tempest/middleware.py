@@ -37,32 +37,19 @@ logger = logging.getLogger(__name__)
 
 JSON_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
 
-# Capabilities FastMCP advertises for every server that this one does not
-# use: it registers no prompts and no MCP Apps UI resources, sends no client
-# log notifications, and its tool and resource catalogs never change while
-# the process runs, so there is nothing to subscribe to or be notified of.
-UI_EXTENSION_ID = "io.modelcontextprotocol/ui"
 
+def served_capabilities() -> ServerCapabilities:
+    """The advertisement that replaces FastMCP's: what this server actually serves.
 
-def served_capabilities(capabilities: ServerCapabilities) -> ServerCapabilities:
-    """Narrow FastMCP's advertisement to what this server actually serves.
-
-    Anything not named here (experimental capabilities, other extensions,
-    capabilities a later FastMCP adds) passes through untouched.
+    An allowlist: tools and resources, whose catalogs never change while the
+    process runs, so there is nothing to subscribe to or be notified of.
+    Everything else FastMCP advertises (prompts, logging, the UI extension,
+    or anything a later release adds) is dropped, so the advertisement cannot
+    outgrow the published contract when the dependency moves.
     """
-    extensions = {
-        key: value
-        for key, value in (capabilities.extensions or {}).items()
-        if key != UI_EXTENSION_ID
-    }
-    return capabilities.model_copy(
-        update={
-            "logging": None,
-            "prompts": None,
-            "resources": ResourcesCapability(subscribe=False, list_changed=False),
-            "tools": ToolsCapability(list_changed=False),
-            "extensions": extensions or None,
-        }
+    return ServerCapabilities(
+        resources=ResourcesCapability(subscribe=False, list_changed=False),
+        tools=ToolsCapability(list_changed=False),
     )
 
 
@@ -113,7 +100,11 @@ def _typed_value(prop: object, value: object) -> int | float | bool | None:
     members = prop.get("anyOf")
     if not isinstance(members, list):
         members = [prop]
-    types = {m.get("type") for m in members if isinstance(m, Mapping)} - {"null"}
+    # Only string `type`s count: a compact nullable (a `type` list) names no
+    # single scalar type, and a list is unhashable.
+    types = {
+        t for m in members if isinstance(m, Mapping) and isinstance(t := m.get("type"), str)
+    } - {"null"}
     if len(types) != 1:
         return None
     kind = str(next(iter(types)))
@@ -163,7 +154,9 @@ def _repair_for(
     (e.g. refresh="latest") gets NO repair: dropping it would silently apply
     the default (refresh=false serves cached data), which may be the opposite
     of the caller's intent. ``details["allowed"]`` then gives the published
-    type and bounds so the agent can choose a valid value itself.
+    type and bounds of every rejected argument, including any that could have
+    been clamped, so the agent can choose valid values itself; with no repair
+    there is no ``repair_changes`` either.
 
     Pydantic reports all argument errors together (verified: hours=100 with
     days=0 yields both), so the retry corrects or drops *each* offending
@@ -188,10 +181,14 @@ def _repair_for(
             if typed is not None:
                 args[k] = typed
     changes: list[dict] = []
-    allowed: dict = {}
+    rejected: dict = {}  # published bounds of every rejected known argument
+    unclampable = False
     for err, name, is_unknown in zip(errors, names, unknown):
         if is_unknown or name is None or name not in properties:
             continue  # unknown arguments are dropped
+        spec = _allowed_for(properties[name])
+        if spec is not None:
+            rejected[name] = spec
         ctx = err.get("ctx") or {}
         bound = next((ctx[k] for k in _BOUND_KEYS if isinstance(ctx.get(k), int)), None)
         if bound is not None:
@@ -201,16 +198,17 @@ def _repair_for(
             if requested is not None:
                 change["requested"] = requested
             changes.append(change)
-        elif (spec := _allowed_for(properties[name])) is not None:
-            allowed[name] = spec
-    if details is not None:
-        if changes:
-            details["repair_changes"] = changes
-        if allowed:
-            details["allowed"] = allowed
-    if allowed:
-        # No faithful corrective call exists; the agent picks the value.
+        elif spec is not None:
+            unclampable = True
+    if unclampable:
+        # No faithful corrective call exists; the agent picks the values. The
+        # clamps describe a repair that is not offered, so they are withheld
+        # and the bounds cover the clampable arguments too.
+        if details is not None:
+            details["allowed"] = rejected
         return None
+    if details is not None and changes:
+        details["repair_changes"] = changes
     if any(r not in args for r in schema.get("required") or ()):
         return None
     if changes:
@@ -376,14 +374,14 @@ class TempestContractMiddleware(Middleware):
         result = await call_next(context)
         if result is None:
             return result
-        return result.model_copy(update={"capabilities": served_capabilities(result.capabilities)})
+        return result.model_copy(update={"capabilities": served_capabilities()})
 
     async def on_discover(self, context: MiddlewareContext, call_next):
         result = await call_next(context)
         capabilities = getattr(result, "capabilities", None)
         if not isinstance(capabilities, ServerCapabilities):
             return result  # an extension-owned result type; not ours to edit
-        return result.model_copy(update={"capabilities": served_capabilities(capabilities)})
+        return result.model_copy(update={"capabilities": served_capabilities()})
 
     async def on_list_tools(self, context: MiddlewareContext, call_next):
         tools = await call_next(context)

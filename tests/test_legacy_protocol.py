@@ -8,6 +8,7 @@ regression that only shows up on the handshake path fails loudly.
 
 import json
 import os
+import re
 from unittest.mock import AsyncMock, patch
 
 import fastmcp
@@ -165,21 +166,32 @@ async def test_advertised_capabilities_are_exactly_what_is_served(mode):
     }
 
 
-def test_capability_filter_keeps_what_it_does_not_name():
+@pytest.mark.parametrize("mode", MODES)
+async def test_capability_filter_is_an_allowlist(mode, monkeypatch):
+    # The published contract promises tools and resources only, so anything
+    # else is dropped whatever it is: a capability or extension a later
+    # FastMCP 4.x starts advertising must not reach clients unreviewed.
     from mcp_types import CompletionsCapability, ServerCapabilities
 
-    from mcp_server_tempest.middleware import UI_EXTENSION_ID, served_capabilities
+    low_level = type(mcp._mcp_server)
+    real = low_level.get_capabilities
 
-    out = served_capabilities(
-        ServerCapabilities(
-            completions=CompletionsCapability(),
-            experimental={"x": {}},
-            extensions={UI_EXTENSION_ID: {}, "com.example/other": {"a": 1}},
+    def with_extras(self, *args, **kwargs) -> ServerCapabilities:
+        return real(self, *args, **kwargs).model_copy(
+            update={
+                "completions": CompletionsCapability(),
+                "experimental": {"x": {}},
+                "extensions": {"com.example/other": {"a": 1}},
+            }
         )
-    )
-    assert out.completions is not None
-    assert out.experimental == {"x": {}}
-    assert out.extensions == {"com.example/other": {"a": 1}}
+
+    monkeypatch.setattr(low_level, "get_capabilities", with_extras)
+    async with fastmcp.Client(mcp, mode=mode) as c:
+        caps = c.initialize_result.capabilities if mode == "legacy" else c.server_capabilities
+    assert caps.model_dump(mode="json", by_alias=True, exclude_none=True) == {
+        "resources": {"subscribe": False, "listChanged": False},
+        "tools": {"listChanged": False},
+    }
 
 
 def test_capability_summary_describes_the_advertisement():
@@ -201,6 +213,12 @@ async def test_server_info_carries_display_metadata(mode):
     assert [(i.src, i.mime_type) for i in info.icons] == [(server_module._ICON_URL, "image/png")]
     assert server_module._ICON_URL.startswith("https://") and server_module._ICON_URL.endswith(
         "icon.png"
+    )
+    # Pinned to a commit, not a branch: an installed release keeps its icon
+    # even if icon.png later moves or changes on main.
+    assert re.fullmatch(
+        r"https://raw\.githubusercontent\.com/briandconnelly/mcp-server-tempest/[0-9a-f]{40}/icon\.png",
+        server_module._ICON_URL,
     )
 
 

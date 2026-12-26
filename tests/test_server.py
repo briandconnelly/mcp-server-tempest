@@ -2552,3 +2552,16 @@ class TestReviewFixes:
                         await get_observation(station_id=12345, detailed=detailed, ctx=mock_ctx)
                     )
                     assert result["observation_available"] is expected
+
+
+async def test_tool_descriptions_say_what_a_null_retry_delay_means():
+    # retry_after_ms is always present and null when the delay is unknown; a
+    # model that reads only the tool description must not take null as "now".
+    import fastmcp
+
+    async with fastmcp.Client(mcp) as c:
+        tools = await c.list_tools()
+    mentioning = [t for t in tools if "retry_after_ms" in (t.description or "")]
+    assert len(mentioning) == 4
+    for t in mentioning:
+        assert "null: back off" in " ".join(t.description.split()), t.name
