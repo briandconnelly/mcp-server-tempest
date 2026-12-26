@@ -106,7 +106,7 @@ Before interpreting sensor values, check:
 
 ## Handling Tool Errors
 
-When a tool call fails, the server returns an error result instead of weather data: a flat JSON object carrying a `code`, a human-readable `message`, a boolean `temporary` flag, and a `request_id`, plus optional `hint`, `field`, `value`, `repair`, `retry_after_ms`, and `details`.
+When a tool call fails, the server returns an error result instead of weather data: a flat JSON object carrying a `code`, a human-readable `message`, a boolean `temporary` flag, `retry_after_ms` (a delay in milliseconds, or `null` when none is known), and a `request_id`, plus optional `hint`, `field`, `value`, `repair`, and `details`.
 When `repair` is present, it is a ready-made retry: call `repair.tool` with `repair.arguments` exactly — but if `details.repair_changes` shows a clamped value (e.g. `hours` 100 → 48), tell the user about the narrower range.
 Translate it into plain language for the user — never surface the raw JSON.
 Act on the `code`:
@@ -120,7 +120,7 @@ Act on the `code`:
   Re-resolve with `tempest_get_stations(refresh=true)` (its `repair` points there) rather than retrying the same id; if the fresh list still contains that id, stop and tell the user.
 - `unknown_tool`: the tool name is stale or mistyped; re-read the tool list and pick a listed tool.
 - `rate_limited`, `upstream_unavailable`: `temporary` is true.
-  Back off briefly (honor `retry_after_ms` if present), retry once, and if it still fails tell the user the service is briefly unavailable and to try again shortly.
+  Back off briefly (honor `retry_after_ms` when it is not `null`), retry once, and if it still fails tell the user the service is briefly unavailable and to try again shortly.
 - `upstream_invalid_response`, `internal_error`: not retryable.
   Report that the data couldn't be retrieved, and include the `request_id` if the user wants to follow up.
 
@@ -270,6 +270,7 @@ When the user asks when rain starts or stops, or how long it will last:
 - Read hourly `precip_probability` and use tiered language: below 30% unlikely, 30–60% possible, above 60% likely.
 - Report onset and offset as station-local time ranges ("likely starting mid-afternoon, tapering after 8pm"), not exact minutes — forecast resolution is hourly.
 - Mention the forecast `precip_type` when it is not plain rain (see Precipitation Type Inference for observation-based inference).
+  It is WeatherFlow's own string (`rain`, `snow`, `sleet`, `storm`, ...) and may be absent; report an unfamiliar value as given rather than guessing what it means.
 
 ## Precipitation Type Inference
 

@@ -18,18 +18,14 @@ classifiers = [
 ]
 requires-python = ">=3.13"
 dependencies = [
+    "aiohttp>=3.10",
     "cachetools>=6.1.0",
-    "fastmcp>=4.0.5,<5",
-    # marshmallow is the parse-failure exception class we catch in rest.py
-    # (raised by weatherflow4py via dataclasses-json). Declared directly so
-    # we don't depend on the transitive dep surviving an upstream refactor.
+    "fastmcp>=4.2.11,<5",
     "jsonschema>=4.26.0",
-    "marshmallow>=3.0",
     "mcp>=2.2,<3",
     "mcp-types>=2.2,<3",
     "platformdirs>=4.0",
     "pydantic>=2.12",
-    "weatherflow4py>=1.4.1",
 ]
 
 [project.scripts]

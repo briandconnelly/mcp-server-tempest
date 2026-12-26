@@ -2,7 +2,7 @@
 
 Launches the packaged server over stdio (via a test launcher that points the
 REST base URL at a loopback fixture server), feeds it a malformed upstream
-body through an endpoint decoded by weatherflow4py, and checks that every
+body through an endpoint, and checks that every
 stdout line is a JSON-RPC message, the tool error is structured, and the
 connection still serves a following call.
 """

@@ -16,6 +16,7 @@ class TestErrorCode:
             "auth_forbidden",
             "invalid_argument",
             "unknown_tool",
+            "resource_not_found",
             "station_not_found",
             "rate_limited",
             "upstream_unavailable",
@@ -40,6 +41,7 @@ class TestWeatherFlowErrorPayload:
             "code": "auth_invalid",
             "message": "bad token",
             "temporary": False,
+            "retry_after_ms": None,
             "request_id": "abc123",
         }
 
@@ -82,7 +84,7 @@ class TestWeatherFlowErrorPayload:
     def test_optional_fields_omitted_when_none(self):
         wfe = WeatherFlowError(code=ErrorCode.AUTH_INVALID, message="bad")
         payload = wfe.to_payload("rid")
-        for k in ("hint", "field", "value", "repair", "retry_after_ms", "details"):
+        for k in ("hint", "field", "value", "repair", "details"):
             assert k not in payload, f"expected {k!r} omitted"
 
     def test_retry_after_ms_round_trips(self):
@@ -105,19 +107,40 @@ class TestWeatherFlowErrorPayload:
         assert "retry_after_ms" in payload
         assert payload["retry_after_ms"] is None
 
-    def test_non_temporary_error_omits_retry_after_ms(self):
-        wfe = WeatherFlowError(code=ErrorCode.STATION_NOT_FOUND, message="no such station")
-        assert "retry_after_ms" not in wfe.to_payload("rid")
+    def test_every_code_emits_retry_after_ms(self):
+        # The key is always present, so an agent never special-cases a
+        # missing field: null unless the error is temporary with a known delay.
+        for code in ErrorCode:
+            payload = WeatherFlowError(code=code, message="x").to_payload("rid")
+            assert "retry_after_ms" in payload, code
+            assert payload["retry_after_ms"] is None, code
 
-    def test_non_temporary_error_with_explicit_value_is_not_dropped(self):
-        # No production code path sets retry_after_ms on a non-temporary
-        # error today, but to_payload must not silently discard one if set.
+    def test_non_temporary_error_never_carries_a_delay(self):
+        # A delay on an error that will not succeed on retry would contradict
+        # `temporary: false`, so one set by mistake is not emitted.
         wfe = WeatherFlowError(
             code=ErrorCode.STATION_NOT_FOUND,
             message="no such station",
             retry_after_ms=1000,
         )
-        assert wfe.to_payload("rid")["retry_after_ms"] == 1000
+        assert wfe.to_payload("rid")["retry_after_ms"] is None
+
+    def test_rpc_data_renames_only_code_and_message(self):
+        wfe = WeatherFlowError(
+            code=ErrorCode.RESOURCE_NOT_FOUND,
+            message="nope",
+            hint="h",
+            field_name="uri",
+            repair={"next_step": "read_capabilities", "tool": "t", "arguments": {}},
+        )
+        payload = wfe.to_payload("rid")
+        data = wfe.to_rpc_data("rid")
+        assert "code" not in data and "message" not in data
+        assert data["machine_code"] == payload.pop("code")
+        assert data["human_message"] == payload.pop("message")
+        assert {k: v for k, v in data.items() if k not in ("machine_code", "human_message")} == (
+            payload
+        )
 
     def test_value_zero_is_included(self):
         # 0 is a meaningful station_id-shaped value; must not be dropped

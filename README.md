@@ -138,7 +138,7 @@ stdio (the default for `uvx mcp-server-tempest` and the configuration above).
 | `tempest_get_stations` | Listing your stations, their locations, and devices. Start here: station IDs can't be guessed. | `refresh` (default `false`) |
 | `tempest_get_station_details` | One station's configuration and hardware, plus the sensor `capabilities` the station list omits | `station_id`; `refresh` |
 | `tempest_get_observation` | Current conditions | `station_id`; `detailed` (default `false`: condensed); `refresh` (default `false`) |
-| `tempest_get_forecast` | Hourly and daily forecast, plus a current snapshot | `station_id`; `hours` 0–48 (default 6; 0 skips hourly); `days` 0–10 (default 2; 0 skips daily); `detailed`; `refresh` |
+| `tempest_get_forecast` | Hourly and daily forecast, plus a current snapshot | `station_id`; `hours` 0–48 (default 6; 0 skips hourly); `days` 0–10 (default 2; 0 skips daily), both JSON integers; `detailed`; `refresh` |
 | `tempest_get_capabilities` | What the server does and doesn't do, its tools, error codes, and a fingerprint of its interface. Needs no API token. | none |
 
 The same capability summary is available as the MCP resource `tempest://capabilities`.
@@ -157,8 +157,10 @@ It is the authoritative, machine-readable contract; the table above is a quick g
   hourly forecasts. Every data result carries `retrieved_at`, when it was fetched upstream.
   Hourly forecast entries include `local_day` and `local_hour` in the station's own timezone.
 - **Errors** come back as a tool error whose structured content has a symbolic `code`
-  (branch on it, not on `message`), `temporary` (plus `retry_after_ms` when true), and,
-  when the server can build one, `repair`: a corrected call to make as-is. The full error
+  (branch on it, not on `message`), `temporary`, `retry_after_ms` (always present; `null`
+  unless a retry delay is known), and, when the server can build one, `repair`: a corrected
+  call to make as-is. Reading an unknown resource URI returns a JSON-RPC error carrying the
+  same fields in `error.data`, with the code spelled `machine_code`. The full error
   contract is the `error_channel` field of the capability summary. Version 0.11.0 changed
   the error format (`next` became `repair`); see the [CHANGELOG](CHANGELOG.md).
 

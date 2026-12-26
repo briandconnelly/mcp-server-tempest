@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastmcp.exceptions import ToolError
 from fastmcp.tools.base import ToolResult
+from jsonschema import Draft202012Validator
 
 import mcp_server_tempest.server as server_module
 from mcp_server_tempest.cache import DiskCache
@@ -1129,7 +1130,11 @@ class TestRelaxedSchema:
         obs = _OBSERVATION_SCHEMA["$defs"]["WeatherObservation"]
         assert obs["required"] == ["timestamp", "observed_at"]
         assert obs["properties"]["air_temperature"] == {"type": "number"}
-        assert "anyOf" in obs["properties"]["lightning_strike_last_at"]
+        # "No strike recorded" stays an explicit null in detailed mode.
+        last_at = Draft202012Validator(obs["properties"]["lightning_strike_last_at"])
+        assert last_at.is_valid(None) and last_at.is_valid("2026-01-01T00:00:00+00:00")
+        assert not last_at.is_valid(5)
+        assert not Draft202012Validator(obs["properties"]["air_temperature"]).is_valid(None)
 
         # Stations: internal IDs optional, core fields required
         st = _STATIONS_SCHEMA["$defs"]["WeatherStation"]
@@ -1314,7 +1319,10 @@ class TestStripExamples:
 # Review 3 (same day) added forecast RFC3339 `*_at` twins, observation
 # wind_direction_cardinal, and forecast station_id to the output schemas:
 # measured 34306 bytes.
-TOOLS_LIST_BUDGET_BYTES = 34500
+# review-neon F4 (2026-12-25): nullable scalars flattened to type arrays,
+# `default: null` dropped, and the per-tool Errors blocks compressed:
+# measured 33134 bytes.
+TOOLS_LIST_BUDGET_BYTES = 33250
 
 
 async def test_tools_list_stays_within_measured_budget():
@@ -1327,6 +1335,59 @@ async def test_tools_list_stays_within_measured_budget():
         ]
     size = len(json.dumps(records, separators=(",", ":")).encode())
     assert size <= TOOLS_LIST_BUDGET_BYTES, f"tools/list is {size} bytes"
+
+
+class TestCompactNullables:
+    """review-neon F4: nullable scalars use JSON Schema's native type array."""
+
+    def test_plain_scalar_union_is_flattened_and_keeps_its_constraints(self):
+        from mcp_server_tempest.server import _compact_nullables
+
+        schema = {
+            "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
+            "default": None,
+            "description": "d",
+        }
+        _compact_nullables(schema)
+        assert schema == {"type": ["integer", "null"], "minimum": 0, "description": "d"}
+        v = Draft202012Validator(schema)
+        assert v.is_valid(None) and v.is_valid(3)
+        assert not v.is_valid(-1) and not v.is_valid("3")
+
+    @pytest.mark.parametrize(
+        "branch",
+        [
+            {"type": "string", "enum": ["a", "b"]},
+            {"type": "string", "const": "a"},
+            {"type": "string", "not": {"type": "null"}},
+            {"type": "string", "allOf": [{"minLength": 1}]},
+            {"type": "integer", "x-unknown-keyword": 1},
+            {"$ref": "#/$defs/X"},
+            {"type": "object", "properties": {}},
+            {"type": "array", "items": {"type": "string"}},
+        ],
+    )
+    def test_non_scalar_or_enum_branches_stay_unions(self, branch):
+        from mcp_server_tempest.server import _compact_nullables
+
+        schema = {"anyOf": [dict(branch), {"type": "null"}], "default": None}
+        _compact_nullables(schema)
+        assert schema == {"anyOf": [branch, {"type": "null"}]}
+
+    def test_a_real_default_is_kept(self):
+        from mcp_server_tempest.server import _compact_nullables
+
+        schema = {"type": "boolean", "default": False}
+        _compact_nullables(schema)
+        assert schema == {"type": "boolean", "default": False}
+
+    def test_published_output_schemas_have_no_nullable_scalar_unions(self):
+        for s in (_STATIONS_SCHEMA, _STATION_SCHEMA, _FORECAST_SCHEMA, _OBSERVATION_SCHEMA):
+            for d in _walk_all_dicts(s):
+                assert d.get("default", ...) is not None
+                for branch in d.get("anyOf", []):
+                    if branch.get("type") in {"string", "integer", "number", "boolean"}:
+                        assert {"enum", "const"} & branch.keys(), d
 
 
 # -- Tests for output schema additionalProperties lockdown --
@@ -1555,7 +1616,6 @@ class TestServerInstructions:
             "NOTES",
             "AMBIENT STATE",
             "REQUIRED",
-            "TYPICAL WORKFLOW",
             "SETUP",
             "SERVER SURFACE",
             "TRANSPORT",
@@ -1576,6 +1636,32 @@ class TestServerInstructions:
         head = mcp.instructions[: self.CLAUDE_CODE_PREFIX_CHARS]
         assert "Results may be cached up to WEATHERFLOW_CACHE_TTL" not in head
         assert "WEATHERFLOW_DISK_CACHE_TTL" in head
+
+    # Claude Code 2.1.296 raised its default cap on MCP server instructions
+    # to 4,096 characters (decisions/006-instructions-prefix.md, read
+    # 2026-10-12). The text exceeded it, so a default session lost the
+    # sentinel and the agent was told to re-read the contract it already
+    # held. Margin is left for a longer version string.
+    CLAUDE_CODE_DEFAULT_CAP_CHARS = 4096
+
+    def test_whole_text_fits_claude_code_default_cap(self):
+        assert len(mcp.instructions) <= self.CLAUDE_CODE_DEFAULT_CAP_CHARS - 150
+
+    def test_reference_detail_lives_in_the_capability_contract(self):
+        # What the instructions no longer spell out must still be published.
+        from mcp_server_tempest.server import _CAPABILITY_CONTRACT
+
+        caching = _CAPABILITY_CONTRACT["caching"]
+        for phrase in ("WEATHERFLOW_CACHE_SIZE", "user_cache_dir", "per-token", "ttlMs"):
+            assert phrase in caching, phrase
+        assert _CAPABILITY_CONTRACT["transport"] == "stdio"
+        assert _CAPABILITY_CONTRACT["protocol"]["accepted_revisions"]
+        assert "Not hashed" in _CAPABILITY_CONTRACT["fingerprint_covers"]
+
+    def test_refresh_rule_is_a_directive_naming_both_ttls(self):
+        head = mcp.instructions[: self.CLAUDE_CODE_PREFIX_CHARS]
+        assert "Pass refresh=true when" in head
+        assert "WEATHERFLOW_CACHE_TTL" in head and "WEATHERFLOW_DISK_CACHE_TTL" in head
 
     def test_sentinel_is_last_line(self):
         assert mcp.instructions.rstrip("\n").splitlines()[-1] == self.SENTINEL
@@ -2015,6 +2101,31 @@ class TestDispatch:
         assert payload["code"] == "auth_invalid"
         assert payload["request_id"] == "preserved-rid"
 
+    @pytest.mark.parametrize(
+        ("sent", "expected"),
+        [
+            ({"code": "auth_invalid", "message": "m", "temporary": False}, None),
+            (
+                {"code": "auth_invalid", "message": "m", "temporary": False, "retry_after_ms": 9},
+                None,
+            ),
+            ({"code": "rate_limited", "message": "m", "temporary": True}, None),
+            ({"code": "rate_limited", "message": "m", "temporary": True, "retry_after_ms": 9}, 9),
+        ],
+    )
+    async def test_pre_structured_error_is_held_to_the_presence_rule(self, sent, expected):
+        # A payload serialized elsewhere must not bypass the envelope's rule
+        # that retry_after_ms is always present and null unless temporary.
+        from mcp_server_tempest.server import _dispatch
+
+        async def work():
+            raise ToolError(json.dumps(sent))
+
+        result = await _dispatch(work)
+        payload = _error_payload(result)
+        assert "retry_after_ms" in payload and payload["retry_after_ms"] == expected
+        assert json.loads(result.content[0].text) == result.structured_content
+
     async def test_unstructured_tool_error_becomes_internal_error(self):
         # Plain ToolError("...") with no JSON body is unstructured and gets
         # wrapped as internal_error so the wire contract holds even when
@@ -2441,3 +2552,16 @@ class TestReviewFixes:
                         await get_observation(station_id=12345, detailed=detailed, ctx=mock_ctx)
                     )
                     assert result["observation_available"] is expected
+
+
+async def test_tool_descriptions_say_what_a_null_retry_delay_means():
+    # retry_after_ms is always present and null when the delay is unknown; a
+    # model that reads only the tool description must not take null as "now".
+    import fastmcp
+
+    async with fastmcp.Client(mcp) as c:
+        tools = await c.list_tools()
+    mentioning = [t for t in tools if "retry_after_ms" in (t.description or "")]
+    assert len(mentioning) == 4
+    for t in mentioning:
+        assert "null: back off" in " ".join(t.description.split()), t.name

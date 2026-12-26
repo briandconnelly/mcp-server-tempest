@@ -23,6 +23,9 @@ class ErrorCode(StrEnum):
     INVALID_ARGUMENT = "invalid_argument"
     # the called tool name is not registered (stale or mistyped name)
     UNKNOWN_TOOL = "unknown_tool"
+    # resources/read named a URI this server does not serve. Travels in
+    # JSON-RPC error.data, not a tool result (see to_rpc_data).
+    RESOURCE_NOT_FOUND = "resource_not_found"
     STATION_NOT_FOUND = "station_not_found"
     RATE_LIMITED = "rate_limited"
     # retryable: upstream is healthy-ish, just temporarily unreachable
@@ -133,6 +136,11 @@ class WeatherFlowError(Exception):
             "code": self.code.value,
             "message": self.message,
             "temporary": self.temporary,
+            # Always present, so agents branch on the value and never on key
+            # presence: a non-negative int when a delay is known, else None
+            # ("retry with backoff" when temporary). Always None on a
+            # non-temporary error, where a delay would contradict `temporary`.
+            "retry_after_ms": self.retry_after_ms if self.temporary else None,
             "request_id": request_id,
         }
         if self.hint is not None:
@@ -141,15 +149,6 @@ class WeatherFlowError(Exception):
             out["field"] = self.field_name
         if self.repair is not None:
             out["repair"] = self.repair
-        if self.temporary:
-            # Always present when temporary: true — non-negative int when
-            # known, else None ("retry with backoff"); agents branch on the
-            # value, not on key presence.
-            out["retry_after_ms"] = self.retry_after_ms
-        elif self.retry_after_ms is not None:
-            # Defensive: never silently drop a set value on a non-temporary
-            # error, even though no code path sets one today.
-            out["retry_after_ms"] = self.retry_after_ms
         # `value` is included whenever it was set explicitly. We only treat
         # `None` as "absent" — `0`, `""`, etc. are meaningful. A value on a
         # sensitively-named field is redacted so a secret is never reflected
@@ -159,6 +158,20 @@ class WeatherFlowError(Exception):
         if self.details:
             out["details"] = self.details
         return out
+
+    def to_rpc_data(self, request_id: str) -> dict[str, Any]:
+        """The same envelope for JSON-RPC `error.data` (resource reads).
+
+        Identical to `to_payload` except that `code`/`message` are spelled
+        `machine_code`/`human_message`, so a serialized error never carries a
+        symbolic `code` beside JSON-RPC's own numeric `error.code`.
+        """
+        payload = self.to_payload(request_id)
+        return {
+            "machine_code": payload.pop("code"),
+            "human_message": payload.pop("message"),
+            **payload,
+        }
 
     def to_tool_result(self, request_id: str) -> ToolResult:
         """Serialize to a fastmcp ToolResult carrying the envelope twice:

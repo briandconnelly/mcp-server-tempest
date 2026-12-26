@@ -312,10 +312,13 @@ def test_no_repair_when_required_parameter_would_be_missing():
         is None
     )
     assert _repair_for(errors, "tempest_get_forecast", {"hours": 100}, schema) is None
+    # Integers are validated strictly, so a numeric string is not preservable.
+    assert (
+        _repair_for(errors, "tempest_get_forecast", {"station_id": "7", "hours": 100}, schema)
+        is None
+    )
     # Control: the same call with a preservable station_id does get a repair.
-    assert _repair_for(
-        errors, "tempest_get_forecast", {"station_id": "7", "hours": 100}, schema
-    ) == {
+    assert _repair_for(errors, "tempest_get_forecast", {"station_id": 7, "hours": 100}, schema) == {
         "next_step": "retry_with_corrected_arguments",
         "tool": "tempest_get_forecast",
         "arguments": {"station_id": 7, "hours": 48},
@@ -362,3 +365,69 @@ async def test_unknown_tool_gets_structured_envelope():
         "arguments": {},
     }
     assert "sk-secret" not in text
+
+
+# -- review-neon F1: forecast counts are strict integers ----------------------
+
+
+@pytest.mark.parametrize("axis", ["hours", "days"])
+@pytest.mark.parametrize("bad", [True, False, "3", 3.0, 2.5])
+async def test_forecast_counts_reject_non_integers(axis, bad):
+    # true would otherwise coerce to 1 and false to 0 (silently dropping the
+    # series); "3" and 3.0 would pass despite the published integer schema.
+    payload, _ = await _call("tempest_get_forecast", {"station_id": 1, axis: bad})
+    assert payload["code"] == "invalid_argument"
+    assert payload["field"] == axis
+    # No faithful corrective value exists, so no repair that would silently
+    # apply the default depth; the agent picks from the published bounds.
+    assert "repair" not in payload
+    assert payload["details"]["allowed"][axis]["type"] == "integer"
+    assert payload["details"]["allowed"][axis]["minimum"] == 0
+
+
+async def test_out_of_range_forecast_count_is_still_clamped():
+    payload, _ = await _call("tempest_get_forecast", {"station_id": 1, "days": 99})
+    assert payload["repair"]["arguments"] == {"station_id": 1, "days": 10}
+    assert payload["details"]["repair_changes"] == [
+        {"argument": "days", "repair_value": 10, "requested": 99}
+    ]
+
+
+def test_typed_value_is_strict_for_integers_and_lax_for_booleans():
+    from mcp_server_tempest.middleware import _typed_value
+
+    integer = {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+    assert _typed_value(integer, 5) == 5
+    for not_an_int in (True, "5", 5.0):
+        assert _typed_value(integer, not_an_int) is None
+    assert _typed_value({"type": "boolean"}, "true") is True
+
+    # The compact nullable form (a `type` list) has no single scalar type to
+    # normalise to; it yields no value instead of raising on the unhashable list.
+    assert _typed_value({"type": ["integer", "null"]}, 5) is None
+
+
+async def test_mixed_clampable_and_unrepairable_errors_give_bounds_for_both():
+    # hours is out of range (clampable alone) and days is the wrong type
+    # (never repairable), so there is no repair. With no repair there must be
+    # no repair_changes describing one, and the agent needs the published
+    # bounds for BOTH arguments, including the one `field` names.
+    payload, _ = await _call("tempest_get_forecast", {"station_id": 1, "hours": 100, "days": "3"})
+    assert "repair" not in payload
+    assert payload["details"]["error_count"] == 2
+    assert "repair_changes" not in payload["details"]
+    assert payload["details"]["allowed"] == {
+        "hours": {"type": "integer", "minimum": 0, "maximum": 48},
+        "days": {"type": "integer", "minimum": 0, "maximum": 10},
+    }
+
+
+# -- review-neon F6: retry_after_ms is always present -------------------------
+
+
+async def test_permanent_error_carries_null_retry_after_ms():
+    for tool, args in (("tempest_get_observation", {"station_id": -5}), ("tempest_nope", {})):
+        payload, text = await _call(tool, args)
+        assert payload["temporary"] is False
+        assert "retry_after_ms" in payload and payload["retry_after_ms"] is None
+        assert '"retry_after_ms":null' in text

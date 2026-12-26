@@ -63,18 +63,31 @@ class TestRealHttpRequests:
         assert len(result["forecast"]["daily"]) == 10
         assert result["current_conditions"]["air_temperature"] == 72.0
 
-    async def test_forecast_malformed_is_invalid_response(self, upstream):
-        upstream.set_text("better_forecast", "{}")
+    async def test_forecast_returns_raw_payload_unchanged(self, upstream):
+        # No decode step sits between upstream and our models: a fractional
+        # accumulation keeps its fraction and an absent counter stays absent
+        # (the weatherflow4py decoder returned 1 and 0 here).
+        payload = raw_forecast()
+        payload["current_conditions"]["precip_accum_local_day"] = 1.9
+        payload["current_conditions"].pop("lightning_strike_count_last_1hr", None)
+        upstream.set_json("better_forecast", payload)
+        result = await api_get_forecast(123, "fake-token")
+        assert result == payload
+        assert result["current_conditions"]["precip_accum_local_day"] == 1.9
+        assert "lightning_strike_count_last_1hr" not in result["current_conditions"]
+
+    @pytest.mark.parametrize("body", ["{not json", "[1, 2]", "null", "1" + "0" * 5000])
+    async def test_forecast_malformed_is_invalid_response(self, upstream, body):
+        upstream.set_text("better_forecast", body)
         with pytest.raises(WeatherFlowError) as excinfo:
             await api_get_forecast(123, "fake-token")
         assert excinfo.value.code is ErrorCode.UPSTREAM_INVALID_RESPONSE
 
-    async def test_forecast_unknown_enum_is_invalid_response(self, upstream):
-        payload = raw_forecast()
-        payload["current_conditions"]["pressure_trend"] = "sideways"
-        upstream.set_json("better_forecast", payload)
+    @pytest.mark.parametrize("first", [None, 5, "x", [1]])
+    async def test_station_details_non_object_row_is_invalid(self, upstream, first):
+        upstream.set_json("stations/7", {**STATIONS_BODY, "stations": [first]})
         with pytest.raises(WeatherFlowError) as excinfo:
-            await api_get_forecast(123, "fake-token")
+            await api_get_station_id(7, "t")
         assert excinfo.value.code is ErrorCode.UPSTREAM_INVALID_RESPONSE
 
     @pytest.mark.parametrize("stations", [None, {}, "x"])
@@ -342,3 +355,22 @@ class TestSessionLifecycle:
         assert len(sessions) == 1
         assert sessions[0].closed
         assert sessions[0].timeout.total == rest._REQUEST_TIMEOUT_SECONDS
+        # Nothing a response sets may persist: the token travels per request.
+        assert isinstance(sessions[0].cookie_jar, aiohttp.DummyCookieJar)
+
+    async def test_supplied_session_is_reused_and_left_open(self, upstream):
+        upstream.set_json("stations", STATIONS_BODY)
+        async with rest.new_session() as shared:
+            with patch("mcp_server_tempest.rest.new_session") as opened:
+                await api_get_stations("fake-token", session=shared)
+                await api_get_stations("fake-token", session=shared)
+            opened.assert_not_called()
+            assert not shared.closed
+        assert len(upstream.requests) == 2
+
+    async def test_closed_session_falls_back_to_a_fresh_one(self, upstream):
+        upstream.set_json("stations", STATIONS_BODY)
+        shared = rest.new_session()
+        await shared.close()
+        await api_get_stations("fake-token", session=shared)
+        assert len(upstream.requests) == 1
